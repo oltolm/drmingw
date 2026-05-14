@@ -33,7 +33,7 @@ set (CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake)
 find_package (WinDbg)
 
 include_directories (
-    ${CMAKE_SOURCE_DIR}/thirdparty/libiberty
+    ${PROJECT_SOURCE_DIR}/thirdparty/libiberty
 )
 
 add_subdirectory (thirdparty)
@@ -148,7 +148,7 @@ endmacro ()
 ##############################################################################
 # Targets
 
-enable_testing ()
+include(CTest)
 
 # Many tests, and the test apps, are driven by Python scripts.
 find_package (Python3 COMPONENTS Interpreter REQUIRED)
