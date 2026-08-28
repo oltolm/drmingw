@@ -14,6 +14,8 @@ project (drmingw
 
 option (ENABLE_COVERAGE "Enable code coverage." OFF)
 
+option (ENABLE_DBGHELPMS "Forward to dbghelpms.dll instead of dbghelp.dll (for embedders such as Very Sleepy)" OFF)
+
 
 ##############################################################################
 # Dependencies
