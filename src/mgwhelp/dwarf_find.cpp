@@ -46,36 +46,37 @@ find_symbol_cbW(uint64_t addr,
                 void *context,
                 int columnno)
 {
+    auto info = (struct dwarf_symbol_info *)context;
+
     switch (lineno) {
     case DWST_BASE_ADDR:
     case DWST_NOT_FOUND:
-        break;
-
     case DWST_NO_DBG_SYM:
     case DWST_NO_SRC_FILE:
+    case DWST_LINE_ADDR:
+        break;
+
+    case DWST_FUNC_ADDR:
+        info->function_addr = addr;
         break;
 
     default:
-        auto info = (struct dwarf_symbol_info *)context;
         info->functionname = funcname;
-        info->offset_addr = addr;
+        if (addr)
+            info->offset_addr = addr - info->function_addr;
         return;
     }
 }
 
 bool
-dwarf_find_symbol(Dwarf_Debug dbg,
-                  void *cuArr,
-                  int cuQty,
-                  Dwarf_Addr image_base_vma,
+dwarf_find_symbol(dwst_module *module,
                   wchar_t *name,
                   Dwarf_Addr image_base,
                   Dwarf_Addr addr,
                   struct dwarf_symbol_info *info)
 {
     *info = {};
-    dwstOfDwarfDebugW(dbg, image_base_vma, name, image_base, &addr, 1, &find_symbol_cbW, info,
-                      cuArr, cuQty);
+    dwstOfModuleW(module, name, image_base, &addr, 1, &find_symbol_cbW, info);
     return !info->functionname.empty();
 }
 
@@ -87,37 +88,38 @@ find_line_cbW(uint64_t addr,
               void *context,
               int columnno)
 {
+    auto info = (struct dwarf_line_info *)context;
+
     switch (lineno) {
     case DWST_BASE_ADDR:
     case DWST_NOT_FOUND:
-        break;
-
     case DWST_NO_DBG_SYM:
     case DWST_NO_SRC_FILE:
+    case DWST_FUNC_ADDR:
+        break;
+
+    case DWST_LINE_ADDR:
+        info->line_addr = addr;
         break;
 
     default:
-        auto info = (struct dwarf_line_info *)context;
         info->filename = filename ? filename : L"";
-        info->offset_addr = addr;
+        if (addr)
+            info->offset_addr = addr - info->line_addr;
         info->line = lineno;
         return;
     }
 }
 
 bool
-dwarf_find_line(Dwarf_Debug dbg,
-                void *cuArr,
-                int cuQty,
-                Dwarf_Addr image_base_vma,
+dwarf_find_line(dwst_module *module,
                 wchar_t *name,
                 Dwarf_Addr image_base,
                 Dwarf_Addr addr,
                 struct dwarf_line_info *info)
 {
     *info = {};
-    dwstOfDwarfDebugW(dbg, image_base_vma, name, image_base, &addr, 1, &find_line_cbW, info,
-                      cuArr, cuQty);
+    dwstOfModuleW(module, name, image_base, &addr, 1, &find_line_cbW, info);
 
     return !info->filename.empty();
 }
