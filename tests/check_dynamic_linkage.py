@@ -27,6 +27,12 @@ dbghelp_exports = {
     "SymLoadModuleExW",
     "UnDecorateSymbolName",
     "UnDecorateSymbolNameW",
+    "SymAddrIncludeInlineTrace",
+    "SymQueryInlineTrace",
+    "SymFromInlineContext",
+    "SymFromInlineContextW",
+    "SymGetLineFromInlineContext",
+    "SymGetLineFromInlineContextW",
 
 	"EnumDirTree",
 	"EnumDirTreeW",
