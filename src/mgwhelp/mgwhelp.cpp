@@ -125,8 +125,7 @@ PEGetImageBase(PBYTE lpFileBase)
 [[maybe_unused]] static BOOL
 pe_find_symbol(struct mgwhelp_module *module,
                DWORD64 Addr,
-               ULONG MaxSymbolNameLen,
-               LPSTR pSymbolName,
+               std::string &SymbolName,
                PDWORD64 pDisplacement)
 {
     PBYTE lpFileBase = module->lpFileBase;
@@ -186,28 +185,28 @@ pe_find_symbol(struct mgwhelp_module *module,
                 SymbolAddr += ImageBase + pSection->VirtualAddress;
             }
 
-            LPCSTR SymbolName;
+            LPCSTR pName;
             char ShortName[9];
             if (pSymbol->N.Name.Short != 0) {
                 strncpy(ShortName, (LPCSTR)pSymbol->N.ShortName, 8);
                 ShortName[8] = '\0';
-                SymbolName = ShortName;
+                pName = ShortName;
             } else {
-                SymbolName = &pStringTable[pSymbol->N.Name.Long];
+                pName = &pStringTable[pSymbol->N.Name.Long];
             }
 
-            if (bUnderscore && SymbolName[0] == '_') {
-                SymbolName = &SymbolName[1];
+            if (bUnderscore && pName[0] == '_') {
+                pName = &pName[1];
             }
 
             if (0) {
-                OutputDebug("%04lu: 0x%08I64X %s\n", i, SymbolAddr, SymbolName);
+                OutputDebug("%04lu: 0x%08I64X %s\n", i, SymbolAddr, pName);
             }
 
-            if (SymbolAddr <= Addr && SymbolName[0] != '.') {
+            if (SymbolAddr <= Addr && pName[0] != '.') {
                 DWORD64 SymbolDisp = Addr - SymbolAddr;
                 if (SymbolDisp < Displacement) {
-                    strncpy(pSymbolName, SymbolName, MaxSymbolNameLen);
+                    SymbolName = pName;
 
                     bRet = TRUE;
 
@@ -651,21 +650,10 @@ SymbolWToA(PSYMBOL_INFOW SymbolW, PSYMBOL_INFO Symbol)
     Symbol->Scope = SymbolW->Scope;
     Symbol->Tag = SymbolW->Tag;
 
-    Symbol->NameLen = 0;
-    if (Symbol->MaxNameLen == 0) {
-        return;
-    }
-
     // NameLen, as dbghelp's, does not count the terminator. A name too
     // long for the buffer is cut short, and still terminated.
-    int n = WideCharToMultiByte(CP_ACP, 0, SymbolW->Name, -1, Symbol->Name, Symbol->MaxNameLen,
-                                nullptr, nullptr);
-    if (n > 0) {
-        Symbol->NameLen = n - 1;
-    } else {
-        Symbol->Name[Symbol->MaxNameLen - 1] = '\0';
-        Symbol->NameLen = (ULONG)strlen(Symbol->Name);
-    }
+    Symbol->NameLen =
+        copyTruncated(toNarrow(CP_ACP, SymbolW->Name), Symbol->Name, Symbol->MaxNameLen);
 }
 
 
@@ -673,18 +661,7 @@ SymbolWToA(PSYMBOL_INFOW SymbolW, PSYMBOL_INFO Symbol)
 static void
 SymbolSetNameW(PSYMBOL_INFOW Symbol, UINT CodePage, const char *name)
 {
-    Symbol->NameLen = 0;
-    if (Symbol->MaxNameLen == 0) {
-        return;
-    }
-
-    int n = MultiByteToWideChar(CodePage, 0, name, -1, Symbol->Name, Symbol->MaxNameLen);
-    if (n > 0) {
-        Symbol->NameLen = n - 1;
-    } else {
-        Symbol->Name[Symbol->MaxNameLen - 1] = L'\0';
-        Symbol->NameLen = (ULONG)wcslen(Symbol->Name);
-    }
+    Symbol->NameLen = copyTruncated(toWide(CodePage, name), Symbol->Name, Symbol->MaxNameLen);
 }
 
 
@@ -696,10 +673,9 @@ LineWToA(PIMAGEHLP_LINEW64 LineW, PIMAGEHLP_LINE64 Line)
     // that may be reused by another function" and that callers should be
     // "sure to copy the data returned to another buffer immediately",
     // therefore the static buffer should be safe.
-    static CHAR FileName[1024];
-    Line->FileName = FileName;
-    WideCharToMultiByte(CP_ACP, 0, LineW->FileName, -1, Line->FileName, sizeof(FileName), nullptr,
-                        nullptr);
+    static std::string FileName;
+    FileName = toNarrow(CP_ACP, LineW->FileName);
+    Line->FileName = &FileName[0];
     Line->LineNumber = LineW->LineNumber;
 }
 
@@ -797,16 +773,20 @@ MgwUnDecorateSymbolName(PCSTR DecoratedName,
                         DWORD UndecoratedLength,
                         DWORD Flags)
 {
-    wchar_t DecoratedNameW[1024];
-    wchar_t UnDecoratedNameW[1024];
+    if (UndecoratedLength == 0) {
+        return 0;
+    }
 
-    MultiByteToWideChar(CP_ACP, 0, DecoratedName, -1, DecoratedNameW, _countof(DecoratedNameW));
-    DWORD len = MgwUnDecorateSymbolNameW(DecoratedNameW, UnDecoratedNameW,
-                                         _countof(UnDecoratedNameW), Flags);
+    // No character takes less than a byte, so whatever fits the caller's
+    // buffer fits in as many UTF-16 characters.
+    std::vector<wchar_t> UnDecoratedNameW(UndecoratedLength);
+    DWORD len = MgwUnDecorateSymbolNameW(toWide(CP_ACP, DecoratedName).c_str(),
+                                         UnDecoratedNameW.data(), UndecoratedLength, Flags);
     if (len == 0) {
         return 0;
     }
-    return copyTruncated(toNarrow(CP_ACP, UnDecoratedNameW), UnDecoratedName, UndecoratedLength);
+    return copyTruncated(toNarrow(CP_ACP, UnDecoratedNameW.data()), UnDecoratedName,
+                         UndecoratedLength);
 }
 
 
@@ -920,9 +900,10 @@ dwarf_fill_line(const dwarf_frame_info &frame, PDWORD pdwDisplacement, PIMAGEHLP
         return FALSE;
     }
 
-    static wchar_t buf[1024];
-    Line->FileName = buf;
-    wcsncpy(buf, frame.filename.c_str(), _countof(buf));
+    // See LineWToA() on why a static buffer is fine.
+    static std::wstring FileName;
+    FileName = frame.filename;
+    Line->FileName = &FileName[0];
     Line->LineNumber = frame.line;
 
     if (pdwDisplacement) {
@@ -947,19 +928,18 @@ MgwSymFromAddrW(HANDLE hProcess, DWORD64 Address, PDWORD64 Displacement, PSYMBOL
     mgwhelp_module *module = mgwhelp_find_module(hProcess, Address, &Offset);
 
     if (module && module->lpFileBase) {
-        char symbol_name[1024];
-        if (pe_find_symbol(module, Offset, _countof(symbol_name), symbol_name, Displacement)) {
-            const char *name = symbol_name;
+        std::string symbol_name;
+        if (pe_find_symbol(module, Offset, symbol_name, Displacement)) {
+            const char *name = symbol_name.c_str();
+            char *output_buffer = NULL;
             if (dwOptions & SYMOPT_UNDNAME) {
-                char *output_buffer = demangle(symbol_name, UNDNAME_NAME_ONLY);
+                output_buffer = demangle(name, UNDNAME_NAME_ONLY);
                 if (output_buffer) {
                     name = output_buffer;
                 }
             }
             SymbolSetNameW(Symbol, CP_ACP, name);
-            if (name != symbol_name) {
-                free((void *)name);
-            }
+            free(output_buffer);
             return TRUE;
         }
     }
@@ -990,12 +970,9 @@ MgwUnDecorateSymbolNameW(PCWSTR DecoratedName,
 {
     assert(DecoratedName != NULL);
 
-    char DecoratedNameA[1024];
+    std::string DecoratedNameA = toNarrow(CP_UTF8, DecoratedName);
 
-    WideCharToMultiByte(CP_UTF8, 0, DecoratedName, -1, DecoratedNameA, sizeof(DecoratedNameA),
-                        nullptr, nullptr);
-
-    char *output_buffer = demangle(DecoratedNameA, Flags);
+    char *output_buffer = demangle(DecoratedNameA.c_str(), Flags);
     if (output_buffer) {
         // Like dbghelp, return the length without the terminator.
         DWORD len =
