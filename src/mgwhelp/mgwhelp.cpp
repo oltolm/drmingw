@@ -63,12 +63,27 @@ struct mgwhelp_module {
 };
 
 
+/*
+ * The result of an address lookup.  Callers walking inline frames query the
+ * same address several times in a row, so the last one is kept.
+ */
+struct mgwhelp_lookup {
+    bool valid = false;
+    DWORD64 Address = 0;
+    struct mgwhelp_module *module = nullptr;
+    DWORD64 Offset = 0;
+    std::vector<dwarf_frame_info> frames;
+};
+
+
 struct mgwhelp_process {
-    struct mgwhelp_process *next;
+    struct mgwhelp_process *next = nullptr;
 
-    HANDLE hProcess;
+    HANDLE hProcess = nullptr;
 
-    struct mgwhelp_module *modules;
+    struct mgwhelp_module *modules = nullptr;
+
+    struct mgwhelp_lookup last_lookup;
 };
 
 
@@ -448,6 +463,7 @@ mgwhelp_module_remove(struct mgwhelp_process *process, DWORD64 Base)
         if (module->Base == Base) {
             *link = module->next;
             mgwhelp_module_destroy(module);
+            process->last_lookup.valid = false;
             return;
         }
         link = &module->next;
@@ -462,9 +478,17 @@ mgwhelp_module_remove(struct mgwhelp_process *process, DWORD64 Base)
 static void
 mgwhelp_module_load(HANDLE hProcess, HANDLE hFile, PCWSTR ImageName, DWORD64 Base)
 {
+    struct mgwhelp_process *process = mgwhelp_process_lookup(hProcess);
+    if (!process) {
+        return;
+    }
+
+    // An earlier lookup may have found no module here.
+    process->last_lookup.valid = false;
+
     struct mgwhelp_module *module = mgwhelp_module_lookup(hProcess, hFile, ImageName, Base);
     if (module && !module->lpFileBase) {
-        mgwhelp_module_remove(mgwhelp_process_lookup(hProcess), Base);
+        mgwhelp_module_remove(process, Base);
         mgwhelp_module_lookup(hProcess, hFile, ImageName, Base);
     }
 }
@@ -487,26 +511,6 @@ mgwhelp_process_lookup(HANDLE hProcess)
 }
 
 
-static struct mgwhelp_module *
-mgwhelp_find_module(HANDLE hProcess, DWORD64 Address, PDWORD64 pOffset)
-{
-    DWORD64 Base;
-    struct mgwhelp_module *module;
-
-    Base = GetModuleBase(hProcess, Address);
-    if (!Base) {
-        return NULL;
-    }
-
-    module = mgwhelp_module_lookup(hProcess, 0, NULL, Base);
-    if (!module) {
-        return NULL;
-    }
-
-    *pOffset = module->image_base_vma + Address - (DWORD64)module->Base;
-
-    return module;
-}
 
 
 static void
@@ -514,7 +518,7 @@ mgwhelp_initialize(HANDLE hProcess)
 {
     struct mgwhelp_process *process;
 
-    process = (struct mgwhelp_process *)calloc(1, sizeof *process);
+    process = new (std::nothrow) mgwhelp_process;
     if (process) {
         process->hProcess = hProcess;
 
@@ -885,7 +889,7 @@ MgwSymCleanup(HANDLE hProcess)
             }
 
             *link = process->next;
-            free(process);
+            delete process;
             break;
         }
 
@@ -929,19 +933,48 @@ makeInlineContext(DWORD FrameIndex)
 }
 
 
-static std::vector<dwarf_frame_info>
-mgwhelp_find_frames(HANDLE hProcess, DWORD64 Address, PDWORD64 pModBase = nullptr)
+/*
+ * Look up the module, and the DWARF frames, of an address.  The result is only
+ * valid until the next lookup.
+ */
+static const struct mgwhelp_lookup &
+mgwhelp_lookup_address(HANDLE hProcess, DWORD64 Address)
 {
-    DWORD64 Offset;
-    mgwhelp_module *module = mgwhelp_find_module(hProcess, Address, &Offset);
+    static const struct mgwhelp_lookup no_lookup;
 
-    if (!module || !mgwhelp_module_dwarf(module)) {
-        return {};
+    struct mgwhelp_process *process = mgwhelp_process_lookup(hProcess);
+    if (!process) {
+        return no_lookup;
     }
-    if (pModBase) {
-        *pModBase = module->Base;
+
+    struct mgwhelp_lookup &lookup = process->last_lookup;
+    if (lookup.valid && lookup.Address == Address) {
+        return lookup;
     }
-    return dwarf_find_frames(module->dwarf, module->LoadedImageName, module->Base, Address);
+
+    lookup.valid = true;
+    lookup.Address = Address;
+    lookup.module = nullptr;
+    lookup.Offset = 0;
+    lookup.frames.clear();
+
+    DWORD64 Base = GetModuleBase(hProcess, Address);
+    if (!Base) {
+        return lookup;
+    }
+
+    struct mgwhelp_module *module = mgwhelp_module_lookup(hProcess, 0, NULL, Base);
+    if (!module || !module->lpFileBase) {
+        return lookup;
+    }
+
+    lookup.module = module;
+    lookup.Offset = module->image_base_vma + Address - module->Base;
+    if (mgwhelp_module_dwarf(module)) {
+        lookup.frames =
+            dwarf_find_frames(module->dwarf, module->LoadedImageName, module->Base, Address);
+    }
+    return lookup;
 }
 
 
@@ -1004,21 +1037,19 @@ MgwSymFromAddrW(HANDLE hProcess, DWORD64 Address, PDWORD64 Displacement, PSYMBOL
 {
     DWORD dwOptions = SymGetOptions();
 
+    const struct mgwhelp_lookup &lookup = mgwhelp_lookup_address(hProcess, Address);
+    mgwhelp_module *module = lookup.module;
+
     // search DWARF symbols first, since we support modules without .debug_aranges
-    DWORD64 ModBase = 0;
-    std::vector<dwarf_frame_info> frames = mgwhelp_find_frames(hProcess, Address, &ModBase);
-    if (!frames.empty() &&
-        dwarf_fill_symbol(frames.back(), ModBase, Address, Displacement, Symbol)) {
+    if (!lookup.frames.empty() &&
+        dwarf_fill_symbol(lookup.frames.back(), module->Base, Address, Displacement, Symbol)) {
         return TRUE;
     }
 
-    DWORD64 Offset;
-    mgwhelp_module *module = mgwhelp_find_module(hProcess, Address, &Offset);
-
-    if (module && module->lpFileBase) {
+    if (module) {
         std::string symbol_name;
         DWORD64 SymbolDisplacement = 0;
-        if (pe_find_symbol(module, Offset, symbol_name, &SymbolDisplacement)) {
+        if (pe_find_symbol(module, lookup.Offset, symbol_name, &SymbolDisplacement)) {
             const char *name = symbol_name.c_str();
             char *output_buffer = NULL;
             if (dwOptions & SYMOPT_UNDNAME) {
@@ -1047,7 +1078,7 @@ MgwSymGetLineFromAddrW64(HANDLE hProcess,
                          PDWORD pdwDisplacement,
                          PIMAGEHLP_LINEW64 Line)
 {
-    std::vector<dwarf_frame_info> frames = mgwhelp_find_frames(hProcess, dwAddr);
+    const std::vector<dwarf_frame_info> &frames = mgwhelp_lookup_address(hProcess, dwAddr).frames;
     if (!frames.empty() && dwarf_fill_line(frames.back(), dwAddr, pdwDisplacement, Line)) {
         return TRUE;
     }
@@ -1081,7 +1112,7 @@ MgwUnDecorateSymbolNameW(PCWSTR DecoratedName,
 DWORD WINAPI
 MgwSymAddrIncludeInlineTrace(HANDLE hProcess, DWORD64 Address)
 {
-    std::vector<dwarf_frame_info> frames = mgwhelp_find_frames(hProcess, Address);
+    const std::vector<dwarf_frame_info> &frames = mgwhelp_lookup_address(hProcess, Address).frames;
     if (!frames.empty()) {
         return frames.size() - 1;
     }
@@ -1099,7 +1130,8 @@ MgwSymQueryInlineTrace(HANDLE hProcess,
                        LPDWORD CurContext,
                        LPDWORD CurFrameIndex)
 {
-    std::vector<dwarf_frame_info> frames = mgwhelp_find_frames(hProcess, CurAddress);
+    const std::vector<dwarf_frame_info> &frames =
+        mgwhelp_lookup_address(hProcess, CurAddress).frames;
     if (!frames.empty()) {
         DWORD InlineCount = frames.size() - 1;
         if (InlineCount == 0) {
@@ -1135,15 +1167,16 @@ MgwSymFromInlineContextW(HANDLE hProcess,
         return MgwSymFromAddrW(hProcess, Address, Displacement, Symbol);
     }
 
-    DWORD64 ModBase = 0;
-    std::vector<dwarf_frame_info> frames = mgwhelp_find_frames(hProcess, Address, &ModBase);
+    const struct mgwhelp_lookup &lookup = mgwhelp_lookup_address(hProcess, Address);
+    const std::vector<dwarf_frame_info> &frames = lookup.frames;
     if (!frames.empty()) {
         DWORD FrameIndex = inlineContextFrameIndex(InlineContext);
         if (FrameIndex >= frames.size() - 1) {
             SetLastError(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        return dwarf_fill_symbol(frames[FrameIndex], ModBase, Address, Displacement, Symbol);
+        return dwarf_fill_symbol(frames[FrameIndex], lookup.module->Base, Address, Displacement,
+                                 Symbol);
     }
 
     return SymFromInlineContextW(hProcess, Address, InlineContext, Displacement, Symbol);
@@ -1162,7 +1195,7 @@ MgwSymGetLineFromInlineContextW(HANDLE hProcess,
         return MgwSymGetLineFromAddrW64(hProcess, dwAddr, pdwDisplacement, Line);
     }
 
-    std::vector<dwarf_frame_info> frames = mgwhelp_find_frames(hProcess, dwAddr);
+    const std::vector<dwarf_frame_info> &frames = mgwhelp_lookup_address(hProcess, dwAddr).frames;
     if (!frames.empty()) {
         DWORD FrameIndex = inlineContextFrameIndex(InlineContext);
         if (FrameIndex >= frames.size() - 1) {
