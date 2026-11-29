@@ -763,6 +763,29 @@ SymbolSetNameW(PSYMBOL_INFOW Symbol, UINT CodePage, const char *name)
 }
 
 
+/*
+ * Call the wide variant of a symbol function, into a zeroed buffer with room
+ * for as many characters as the caller's, and convert the result.  The other
+ * fields, e.g. Flags, which lets callers detect symbols that were merely
+ * derived from DLL exports, are propagated too.
+ */
+template <class Func>
+static BOOL
+SymbolCallA(PSYMBOL_INFO Symbol, Func func)
+{
+    ULONG MaxNameLen = Symbol->MaxNameLen;
+    std::vector<BYTE> buffer(sizeof(SYMBOL_INFOW) + (size_t)MaxNameLen * sizeof(WCHAR));
+    PSYMBOL_INFOW SymbolW = (PSYMBOL_INFOW)buffer.data();
+    SymbolW->SizeOfStruct = sizeof *SymbolW;
+    SymbolW->MaxNameLen = MaxNameLen;
+    if (!func(SymbolW)) {
+        return FALSE;
+    }
+    SymbolWToA(SymbolW, Symbol);
+    return TRUE;
+}
+
+
 static void
 LineWToA(PIMAGEHLP_LINEW64 LineW, PIMAGEHLP_LINE64 Line)
 {
@@ -781,28 +804,9 @@ LineWToA(PIMAGEHLP_LINEW64 LineW, PIMAGEHLP_LINE64 Line)
 BOOL WINAPI
 MgwSymFromAddr(HANDLE hProcess, DWORD64 Address, PDWORD64 Displacement, PSYMBOL_INFO Symbol)
 {
-    char buffer[1024] = {};
-    PSYMBOL_INFOW SymbolW = (PSYMBOL_INFOW)buffer;
-    SymbolW->SizeOfStruct = sizeof *SymbolW;
-    SymbolW->MaxNameLen = ((sizeof(buffer) - sizeof *SymbolW) / sizeof(WCHAR)) - 1;
-    if (MgwSymFromAddrW(hProcess, Address, Displacement, SymbolW)) {
-        // Propagate the other fields, e.g. Flags, which lets callers detect
-        // symbols that were merely derived from DLL exports
-        Symbol->TypeIndex = SymbolW->TypeIndex;
-        Symbol->Size = SymbolW->Size;
-        Symbol->ModBase = SymbolW->ModBase;
-        Symbol->Flags = SymbolW->Flags;
-        Symbol->Value = SymbolW->Value;
-        Symbol->Address = SymbolW->Address;
-        Symbol->Register = SymbolW->Register;
-        Symbol->Scope = SymbolW->Scope;
-        Symbol->Tag = SymbolW->Tag;
-        SymbolWToA(SymbolW, Symbol);
-        Symbol->NameLen = strnlen(Symbol->Name, Symbol->MaxNameLen);
-        return TRUE;
-    } else {
-        return FALSE;
-    }
+    return SymbolCallA(Symbol, [&](PSYMBOL_INFOW SymbolW) {
+        return MgwSymFromAddrW(hProcess, Address, Displacement, SymbolW);
+    });
 }
 
 
@@ -831,16 +835,9 @@ MgwSymFromInlineContext(HANDLE hProcess,
                         PDWORD64 Displacement,
                         PSYMBOL_INFO Symbol)
 {
-    char buffer[1024] = {};
-    PSYMBOL_INFOW SymbolW = (PSYMBOL_INFOW)buffer;
-    SymbolW->SizeOfStruct = sizeof *SymbolW;
-    SymbolW->MaxNameLen = ((sizeof(buffer) - sizeof *SymbolW) / sizeof(WCHAR)) - 1;
-    if (MgwSymFromInlineContextW(hProcess, Address, InlineContext, Displacement, SymbolW)) {
-        SymbolWToA(SymbolW, Symbol);
-        return TRUE;
-    } else {
-        return FALSE;
-    }
+    return SymbolCallA(Symbol, [&](PSYMBOL_INFOW SymbolW) {
+        return MgwSymFromInlineContextW(hProcess, Address, InlineContext, Displacement, SymbolW);
+    });
 }
 
 
