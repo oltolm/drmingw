@@ -50,13 +50,14 @@ struct mgwhelp_module {
     wchar_t LoadedImageName[MAX_PATH];
 
     // NULL if the image couldn't be opened, or isn't a valid PE image.
-    HANDLE hFileMapping;
     PBYTE lpFileBase;
     SIZE_T nFileSize;
     PIMAGE_NT_HEADERS pNtHeaders;
 
     DWORD64 image_base_vma;
 
+    // DWARF is only read on the first lookup that needs it.
+    bool dwarf_loaded;
     Dwarf_Debug dbg;
     dwst_module *dwarf;
 };
@@ -283,7 +284,7 @@ mgwhelp_module_create(struct mgwhelp_process *process, HANDLE hFile, PCWSTR Imag
     BOOL bOwnFile;
     DWORD dwFileSizeHi;
     DWORD dwFileSizeLo;
-    Dwarf_Error error;
+    HANDLE hFileMapping;
 
     module = (struct mgwhelp_module *)calloc(1, sizeof *module);
     if (!module) {
@@ -319,14 +320,16 @@ mgwhelp_module_create(struct mgwhelp_process *process, HANDLE hFile, PCWSTR Imag
         bOwnFile = TRUE;
     }
 
-    module->hFileMapping = CreateFileMapping(hFile, NULL, PAGE_READONLY, 0, 0, NULL);
-    if (!module->hFileMapping) {
+    hFileMapping = CreateFileMapping(hFile, NULL, PAGE_READONLY, 0, 0, NULL);
+    if (!hFileMapping) {
         goto no_file_mapping;
     }
 
-    module->lpFileBase = (PBYTE)MapViewOfFile(module->hFileMapping, FILE_MAP_READ, 0, 0, 0);
+    // The view keeps the mapping alive.
+    module->lpFileBase = (PBYTE)MapViewOfFile(hFileMapping, FILE_MAP_READ, 0, 0, 0);
+    CloseHandle(hFileMapping);
     if (!module->lpFileBase) {
-        goto no_view_of_file;
+        goto no_file_mapping;
     }
 
     dwFileSizeHi = 0;
@@ -343,16 +346,10 @@ mgwhelp_module_create(struct mgwhelp_process *process, HANDLE hFile, PCWSTR Imag
         OutputDebug("MGWHELP: %ls - not a valid PE image\n", module->LoadedImageName);
         UnmapViewOfFile(module->lpFileBase);
         module->lpFileBase = NULL;
-        goto no_view_of_file;
+        goto no_file_mapping;
     }
 
     module->image_base_vma = PEGetImageBase(module->pNtHeaders);
-
-    error = 0;
-    if (mgwhelp_dwarf_pe_init(hFile, module->LoadedImageName, 0, 0, &module->dbg, &error) ==
-        DW_DLV_OK) {
-        module->dwarf = dwstModuleOpen(module->dbg, module->image_base_vma);
-    }
 
     if (bOwnFile) {
         CloseHandle(hFile);
@@ -363,9 +360,6 @@ mgwhelp_module_create(struct mgwhelp_process *process, HANDLE hFile, PCWSTR Imag
 
     return module;
 
-no_view_of_file:
-    CloseHandle(module->hFileMapping);
-    module->hFileMapping = NULL;
 no_file_mapping:
     if (bOwnFile) {
         CloseHandle(hFile);
@@ -392,9 +386,29 @@ mgwhelp_module_destroy(struct mgwhelp_module *module)
 
     if (module->lpFileBase) {
         UnmapViewOfFile(module->lpFileBase);
-        CloseHandle(module->hFileMapping);
     }
     free(module);
+}
+
+
+/// Open the module's DWARF information, the first time it's needed.
+static dwst_module *
+mgwhelp_module_dwarf(struct mgwhelp_module *module)
+{
+    if (!module->dwarf_loaded) {
+        module->dwarf_loaded = true;
+        if (module->lpFileBase) {
+            Dwarf_Error error = nullptr;
+            int res = mgwhelp_dwarf_pe_init(module->lpFileBase, module->nFileSize,
+                                            module->LoadedImageName, 0, 0, &module->dbg, &error);
+            if (res == DW_DLV_OK) {
+                module->dwarf = dwstModuleOpen(module->dbg, module->image_base_vma);
+            } else if (res == DW_DLV_ERROR) {
+                dwarf_dealloc_error(nullptr, error);
+            }
+        }
+    }
+    return module->dwarf;
 }
 
 
@@ -921,7 +935,7 @@ mgwhelp_find_frames(HANDLE hProcess, DWORD64 Address, PDWORD64 pModBase = nullpt
     DWORD64 Offset;
     mgwhelp_module *module = mgwhelp_find_module(hProcess, Address, &Offset);
 
-    if (!module || !module->dwarf) {
+    if (!module || !mgwhelp_module_dwarf(module)) {
         return {};
     }
     if (pModBase) {
