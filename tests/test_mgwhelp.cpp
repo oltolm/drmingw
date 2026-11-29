@@ -422,6 +422,21 @@ main(int argc, char **argv)
 
         checkSymLine(hProcess, (PVOID)&foo, "foo", __FILE__, foo_line, 0, 0);
 
+        // A name too long for the buffer is cut short, and terminated
+        {
+            struct {
+                SYMBOL_INFO Symbol;
+                CHAR Name[8];
+            } s;
+            memset(&s, 'X', sizeof s);
+            s.Symbol.SizeOfStruct = sizeof s.Symbol;
+            s.Symbol.MaxNameLen = 3;
+            DWORD64 Displacement = 0;
+            ok = SymFromAddr(hProcess, (DWORD64)(UINT_PTR)&foo, &Displacement, &s.Symbol);
+            ok = ok && strcmp(s.Symbol.Name, "fo") == 0 && s.Symbol.NameLen == 2;
+            test_line(ok, "SymFromAddr(&foo) with MaxNameLen = 3");
+        }
+
         checkSymLine(hProcess, (PVOID)&interleaved_a1, "interleaved_a1", __FILE__, interleaved_a1_line, 0, 0);
         checkSymLine(hProcess, (PVOID)&interleaved_b, "interleaved_b", "test_mgwhelp_b.cpp", interleaved_b_line, 0, 0);
         checkSymLine(hProcess, (PVOID)&interleaved_a3, "interleaved_a3", __FILE__, interleaved_a3_line, 0, 0);
