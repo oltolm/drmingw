@@ -23,6 +23,7 @@
 
 #include <assert.h>
 #include <stdlib.h>
+#include <wchar.h>
 
 #include <windows.h>
 #include <dbghelp.h>
@@ -186,7 +187,8 @@ checkUnDecorate(const char *szDecoratedName, DWORD Flags, const char *szExpected
     char szName[256];
     memset(szName, 'x', sizeof szName);
     DWORD dwRet = UnDecorateSymbolName(szDecoratedName, szName, sizeof szName, Flags);
-    bool ok = dwRet == strlen(szExpected) && strcmp(szName, szExpected) == 0;
+    bool ok = dwRet == strlen(szExpected) && memchr(szName, 0, sizeof szName) &&
+              strcmp(szName, szExpected) == 0;
     test_line(ok, "UnDecorateSymbolName(\"%s\", 0x%lx)", szDecoratedName, Flags);
     if (!ok) {
         test_diagnostic("\"%.*s\" (%lu) != \"%s\"", (int)sizeof szName, szName, dwRet,
@@ -196,10 +198,14 @@ checkUnDecorate(const char *szDecoratedName, DWORD Flags, const char *szExpected
     wchar_t szDecoratedNameW[256];
     MultiByteToWideChar(CP_ACP, 0, szDecoratedName, -1, szDecoratedNameW, _countof(szDecoratedNameW));
     wchar_t szNameW[256];
+    wmemset(szNameW, L'x', _countof(szNameW));
     dwRet = UnDecorateSymbolNameW(szDecoratedNameW, szNameW, _countof(szNameW), Flags);
     char szNameA[256] = "";
-    WideCharToMultiByte(CP_ACP, 0, szNameW, -1, szNameA, sizeof szNameA, NULL, NULL);
-    ok = dwRet == strlen(szExpected) && strcmp(szNameA, szExpected) == 0;
+    bool terminated = wmemchr(szNameW, 0, _countof(szNameW)) != NULL;
+    if (terminated) {
+        WideCharToMultiByte(CP_ACP, 0, szNameW, -1, szNameA, sizeof szNameA, NULL, NULL);
+    }
+    ok = dwRet == strlen(szExpected) && terminated && strcmp(szNameA, szExpected) == 0;
     test_line(ok, "UnDecorateSymbolNameW(\"%s\", 0x%lx)", szDecoratedName, Flags);
     if (!ok) {
         test_diagnostic("\"%s\" (%lu) != \"%s\"", szNameA, dwRet, szExpected);
@@ -398,6 +404,10 @@ main(int argc, char **argv)
         test_line(GetProcAddress(hMgwHelpDll, "SymGetOptions") != NULL, "GetProcAddress(\"SymGetOptions\")");
         test_line(GetProcAddress(hMgwHelpDll, "SymGetOptions@0") == NULL, "!GetProcAddress(\"SymGetOptions\")");
     }
+
+    // Names demangled by mgwhelp, and passed through to DbgHelp
+    checkUnDecorate("_Z3fooi", 0, "foo(int)");
+    checkUnDecorate("main", 0, "main");
 
     // Don't invade the process, but load the modules we look up in ourselves,
     // so that every lookup below uses the modules that MgwSymLoadModuleEx
