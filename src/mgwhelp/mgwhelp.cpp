@@ -49,9 +49,11 @@ struct mgwhelp_module {
     DWORD64 Base;
     wchar_t LoadedImageName[MAX_PATH];
 
+    // NULL if the image couldn't be opened, or isn't a valid PE image.
     HANDLE hFileMapping;
     PBYTE lpFileBase;
     SIZE_T nFileSize;
+    PIMAGE_NT_HEADERS pNtHeaders;
 
     DWORD64 image_base_vma;
 
@@ -92,34 +94,28 @@ pe_find_symbol(struct mgwhelp_module *module,
                std::string &SymbolName,
                PDWORD64 pDisplacement)
 {
-    PBYTE lpFileBase = module->lpFileBase;
-    PIMAGE_DOS_HEADER pDosHeader;
-    PIMAGE_NT_HEADERS pNtHeaders;
+    PIMAGE_NT_HEADERS pNtHeaders = module->pNtHeaders;
     PIMAGE_OPTIONAL_HEADER pOptionalHeader;
     PIMAGE_OPTIONAL_HEADER32 pOptionalHeader32;
     PIMAGE_OPTIONAL_HEADER64 pOptionalHeader64;
     DWORD64 ImageBase = 0;
     BOOL bUnderscore = TRUE;
 
-    pDosHeader = (PIMAGE_DOS_HEADER)lpFileBase;
-    pNtHeaders = (PIMAGE_NT_HEADERS)(lpFileBase + pDosHeader->e_lfanew);
-    PIMAGE_SECTION_HEADER Sections =
-        (PIMAGE_SECTION_HEADER)((PBYTE)pNtHeaders + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) +
-                                pNtHeaders->FileHeader.SizeOfOptionalHeader);
-    PIMAGE_SYMBOL pSymbolTable =
-        (PIMAGE_SYMBOL)(lpFileBase + pNtHeaders->FileHeader.PointerToSymbolTable);
-    PSTR pStringTable = (PSTR)&pSymbolTable[pNtHeaders->FileHeader.NumberOfSymbols];
+    struct mgwhelp_pe_symbol_table SymbolTable;
+    if (!mgwhelp_pe_symbol_table(module->lpFileBase, module->nFileSize, pNtHeaders,
+                                 &SymbolTable)) {
+        if (pNtHeaders->FileHeader.PointerToSymbolTable != 0) {
+            OutputDebug("MGWHELP: %ls - symbol table extends beyond image size\n",
+                        module->LoadedImageName);
+        }
+        return FALSE;
+    }
+
+    PIMAGE_SECTION_HEADER Sections = IMAGE_FIRST_SECTION(pNtHeaders);
+    WORD NumberOfSections = pNtHeaders->FileHeader.NumberOfSections;
     pOptionalHeader = &pNtHeaders->OptionalHeader;
     pOptionalHeader32 = (PIMAGE_OPTIONAL_HEADER32)pOptionalHeader;
     pOptionalHeader64 = (PIMAGE_OPTIONAL_HEADER64)pOptionalHeader;
-
-    if (pNtHeaders->FileHeader.PointerToSymbolTable +
-            pNtHeaders->FileHeader.NumberOfSymbols * sizeof pSymbolTable[0] >
-        module->nFileSize) {
-        OutputDebug("MGWHELP: %ls - symbol table extends beyond image size\n",
-                    module->LoadedImageName);
-        return FALSE;
-    }
 
     switch (pOptionalHeader->Magic) {
     case IMAGE_NT_OPTIONAL_HDR32_MAGIC:
@@ -138,12 +134,15 @@ pe_find_symbol(struct mgwhelp_module *module,
     BOOL bRet = FALSE;
 
     DWORD i;
-    for (i = 0; i < pNtHeaders->FileHeader.NumberOfSymbols; ++i) {
-        PIMAGE_SYMBOL pSymbol = &pSymbolTable[i];
+    for (i = 0; i < SymbolTable.NumberOfSymbols; ++i) {
+        PIMAGE_SYMBOL pSymbol = &SymbolTable.pSymbols[i];
 
         if (ISFCN(pSymbol->Type)) {
             DWORD64 SymbolAddr = pSymbol->Value;
             SHORT SectionNumber = pSymbol->SectionNumber;
+            if (SectionNumber > NumberOfSections) {
+                goto next;
+            }
             if (SectionNumber > 0) {
                 PIMAGE_SECTION_HEADER pSection = Sections + SectionNumber - 1;
                 SymbolAddr += ImageBase + pSection->VirtualAddress;
@@ -156,7 +155,10 @@ pe_find_symbol(struct mgwhelp_module *module,
                 ShortName[8] = '\0';
                 pName = ShortName;
             } else {
-                pName = &pStringTable[pSymbol->N.Name.Long];
+                pName = mgwhelp_pe_string(&SymbolTable, pSymbol->N.Name.Long);
+                if (!pName) {
+                    goto next;
+                }
             }
 
             if (bUnderscore && pName[0] == '_') {
@@ -183,6 +185,7 @@ pe_find_symbol(struct mgwhelp_module *module,
             }
         }
 
+    next:
         i += pSymbol->NumberOfAuxSymbols;
     }
 
@@ -435,7 +438,15 @@ mgwhelp_module_create(struct mgwhelp_process *process, HANDLE hFile, PCWSTR Imag
     assert(dwFileSizeHi == 0);
 #endif
 
-    module->image_base_vma = PEGetImageBase(module->lpFileBase);
+    module->pNtHeaders = mgwhelp_pe_nt_headers(module->lpFileBase, module->nFileSize);
+    if (!module->pNtHeaders) {
+        OutputDebug("MGWHELP: %ls - not a valid PE image\n", module->LoadedImageName);
+        UnmapViewOfFile(module->lpFileBase);
+        module->lpFileBase = NULL;
+        goto no_view_of_file;
+    }
+
+    module->image_base_vma = PEGetImageBase(module->pNtHeaders);
 
     error = 0;
     if (mgwhelp_dwarf_pe_init(hFile, module->LoadedImageName, 0, 0, &module->dbg, &error) ==

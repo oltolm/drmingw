@@ -394,6 +394,36 @@ checkInlined(HANDLE hProcess,
 }
 
 
+static void
+checkMalformed(HANDLE hProcess, const char *szName, const void *pData, DWORD cbData)
+{
+    char szPath[MAX_PATH];
+    GetTempPathA(sizeof szPath, szPath);
+    strcat(szPath, szName);
+    HANDLE hFile = CreateFileA(szPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD cbWritten;
+    WriteFile(hFile, pData, cbData, &cbWritten, NULL);
+    CloseHandle(hFile);
+
+    // Neither must crash
+    const DWORD64 BaseOfDll = 0x10000000;
+    SymLoadModuleEx(hProcess, NULL, szPath, NULL, BaseOfDll, 0x10000, NULL, 0);
+    struct {
+        SYMBOL_INFO Symbol;
+        CHAR Name[256];
+    } s;
+    memset(&s, 0, sizeof s);
+    s.Symbol.SizeOfStruct = sizeof s.Symbol;
+    s.Symbol.MaxNameLen = sizeof s.Symbol.Name + sizeof s.Name;
+    DWORD64 Displacement = 0;
+    SymFromAddr(hProcess, BaseOfDll + 0x1000, &Displacement, &s.Symbol);
+    SymUnloadModule64(hProcess, BaseOfDll);
+
+    DeleteFileA(szPath);
+    test_line(true, "SymLoadModuleEx(\"%s\")", szName);
+}
+
+
 static const DWORD inlined_line = __LINE__ + 4;
 static inline __attribute__ ((always_inline)) void
 inlined(HANDLE hProcess, DWORD dwCallerLine)
@@ -511,6 +541,26 @@ main(int argc, char **argv)
             ok = SymFromAddr(hProcess, (DWORD64)(UINT_PTR)pHeap, &Displacement, &s.Symbol);
             test_line(!ok, "!SymFromAddr(heap)");
             free(pHeap);
+        }
+
+        // Malformed images must be rejected, not read past their end
+        {
+            char szExe[MAX_PATH];
+            GetModuleFileNameA(NULL, szExe, sizeof szExe);
+            static BYTE truncated[1024];
+            DWORD cbTruncated = 0;
+            HANDLE hExe = CreateFileA(szExe, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                                      0, NULL);
+            ReadFile(hExe, truncated, sizeof truncated, &cbTruncated, NULL);
+            CloseHandle(hExe);
+
+            static BYTE garbage[64];
+            memset(garbage, 0xff, sizeof garbage);
+            garbage[0] = 'M';
+            garbage[1] = 'Z';
+
+            checkMalformed(hProcess, "test_mgwhelp_truncated.dll", truncated, cbTruncated);
+            checkMalformed(hProcess, "test_mgwhelp_garbage.dll", garbage, sizeof garbage);
         }
 
         // Unloading must drop mgwhelp's copy of the module, which is then
