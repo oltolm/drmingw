@@ -35,14 +35,52 @@ if(ENABLE_DBGHELPMS)
 set (MGWHELP_DBGHELP_DLL "dbghelpms.dll" CACHE STRING
      "File name of the dbghelp implementation mgwhelp forwards to")
 
+set (MGWHELP_DBGHELP_DEF "${CMAKE_CURRENT_SOURCE_DIR}/dbghelp.def")
+set (MGWHELP_DBGHELP_DLLTOOL_FLAGS)
+if (CMAKE_SIZEOF_VOID_P EQUAL 4)
+    # 32-bit callers reference stdcall names, such as _SymInitialize@12, while
+    # dbghelp exports them undecorated.  Decorate dbghelp.def's names, taking
+    # the decorations from mgwhelp32imp.def, and have dlltool --kill-at map
+    # them back.
+    set_property (DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        ${CMAKE_CURRENT_SOURCE_DIR}/dbghelp.def
+        ${CMAKE_CURRENT_SOURCE_DIR}/mgwhelp32imp.def
+    )
+    file (STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/dbghelp.def _dbghelp_lines)
+    file (STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/mgwhelp32imp.def _mgwhelp32_lines)
+    set (_dbghelp32_def "EXPORTS\n")
+    foreach (_line IN LISTS _dbghelp_lines)
+        string (STRIP "${_line}" _name)
+        if (_name STREQUAL "" OR _name MATCHES "^;" OR _name STREQUAL "EXPORTS")
+            continue ()
+        endif ()
+        set (_decorated)
+        foreach (_line32 IN LISTS _mgwhelp32_lines)
+            string (STRIP "${_line32}" _line32)
+            if (_line32 MATCHES "^${_name}@[0-9]+$")
+                set (_decorated "${_line32}")
+                break ()
+            endif ()
+        endforeach ()
+        if (NOT _decorated)
+            message (FATAL_ERROR "dbghelp.def: ${_name} has no stdcall decoration in mgwhelp32imp.def")
+        endif ()
+        string (APPEND _dbghelp32_def "${_decorated}\n")
+    endforeach ()
+    set (MGWHELP_DBGHELP_DEF "${CMAKE_CURRENT_BINARY_DIR}/dbghelp32.def")
+    file (CONFIGURE OUTPUT ${MGWHELP_DBGHELP_DEF} CONTENT "${_dbghelp32_def}" @ONLY)
+    set (MGWHELP_DBGHELP_DLLTOOL_FLAGS --kill-at)
+endif ()
+
 set (MGWHELP_DBGHELP_IMPLIB "${CMAKE_CURRENT_BINARY_DIR}/libmgwdbghelp.a")
 add_custom_command (
     OUTPUT ${MGWHELP_DBGHELP_IMPLIB}
     COMMAND ${CMAKE_DLLTOOL}
             --dllname ${MGWHELP_DBGHELP_DLL}
-            --input-def ${CMAKE_CURRENT_SOURCE_DIR}/dbghelp.def
+            ${MGWHELP_DBGHELP_DLLTOOL_FLAGS}
+            --input-def ${MGWHELP_DBGHELP_DEF}
             --output-lib ${MGWHELP_DBGHELP_IMPLIB}
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/dbghelp.def
+    DEPENDS ${MGWHELP_DBGHELP_DEF}
     COMMENT "Generating import library for ${MGWHELP_DBGHELP_DLL}"
     VERBATIM
 )

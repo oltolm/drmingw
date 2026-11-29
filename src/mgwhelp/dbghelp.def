@@ -22,6 +22,7 @@ ImageRvaToVa
 ImagehlpApiVersion
 ImagehlpApiVersionEx
 MakeSureDirectoryPathExists
+MapDebugInformation
 MiniDumpReadDumpStream
 MiniDumpWriteDump
 SearchTreeForFile
@@ -108,4 +109,5 @@ SymUnDName
 SymUnDName64
 SymUnloadModule64
 UnDecorateSymbolNameW
+UnmapDebugInformation
 WinDbgExtensionDllInit
