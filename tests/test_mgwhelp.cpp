@@ -497,6 +497,22 @@ main(int argc, char **argv)
         checkUnDecorate(MANGLED_EXPORT_C, UNDNAME_NAME_ONLY, "test_mgwhelp_ns::export_c");
         checkUnDecorate(MANGLED_EXPORT_C, UNDNAME_NO_ARGUMENTS, "test_mgwhelp_ns::export_c");
 
+        // Heap memory is in no module
+        {
+            void *pHeap = malloc(16);
+            struct {
+                SYMBOL_INFO Symbol;
+                CHAR Name[256];
+            } s;
+            memset(&s, 0, sizeof s);
+            s.Symbol.SizeOfStruct = sizeof s.Symbol;
+            s.Symbol.MaxNameLen = sizeof s.Symbol.Name + sizeof s.Name;
+            DWORD64 Displacement = 0;
+            ok = SymFromAddr(hProcess, (DWORD64)(UINT_PTR)pHeap, &Displacement, &s.Symbol);
+            test_line(!ok, "!SymFromAddr(heap)");
+            free(pHeap);
+        }
+
         // Unloading must drop mgwhelp's copy of the module, which is then
         // reopened on the next lookup.
         DWORD64 BaseOfExe = (DWORD64)(UINT_PTR)GetModuleHandleA(NULL);
