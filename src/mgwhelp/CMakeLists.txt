@@ -114,9 +114,22 @@ install (TARGETS mgwhelp LIBRARY DESTINATION bin)
 
 # Bundle DbgHelp and SymSrv DLLs
 if (WINDBG_FOUND)
+    if (ENABLE_DBGHELPMS)
+        # Ship dbghelp under the name mgwhelp imports it by, so it doesn't
+        # shadow the OS copy.
+        install (
+            FILES "${WINDBG_DIR}/dbghelp.dll"
+            DESTINATION bin
+            RENAME ${MGWHELP_DBGHELP_DLL}
+        )
+    else ()
+        install (
+            FILES "${WINDBG_DIR}/dbghelp.dll"
+            DESTINATION bin
+        )
+    endif ()
     install (
         FILES
-            "${WINDBG_DIR}/dbghelp.dll"
             "${WINDBG_DIR}/symsrv.dll"
             "${WINDBG_DIR}/symsrv.yes"
         DESTINATION bin
