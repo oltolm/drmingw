@@ -95,6 +95,19 @@ checkSym(HANDLE hProcess,
             test_diagnostic("Displacement = %I64x != %I64x",
                             Displacement, dwExpectDisplacement);
         }
+        ok = s.Symbol.Address == dwAddr - Displacement;
+        test_line(ok, "SymFromAddr(&%s).Address", szSymbolName);
+        if (!ok) {
+            test_diagnostic("Address = %I64x != %I64x",
+                            s.Symbol.Address, dwAddr - Displacement);
+        }
+        // DbgHelp leaves ModBase 0 for symbols derived from DLL exports
+        ok = (s.Symbol.Flags & SYMFLAG_EXPORT) ||
+             (s.Symbol.ModBase != 0 && s.Symbol.ModBase <= s.Symbol.Address);
+        test_line(ok, "SymFromAddr(&%s).ModBase", szSymbolName);
+        if (!ok) {
+            test_diagnostic("ModBase = %I64x", s.Symbol.ModBase);
+        }
     }
 }
 
@@ -146,6 +159,12 @@ checkSymLine(HANDLE hProcess,
         if (!ok) {
             test_diagnostic("Displacement = %lx != %I64x",
                             dwDisplacement, dwExpectLineDisplacement);
+        }
+        ok = Line.Address == dwAddr - dwDisplacement;
+        test_line(ok, "SymGetLineFromAddr64(&%s).Address", szSymbolName);
+        if (!ok) {
+            test_diagnostic("Address = %I64x != %I64x",
+                            Line.Address, dwAddr - dwDisplacement);
         }
     }
 }

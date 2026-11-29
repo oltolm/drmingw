@@ -641,6 +641,7 @@ SymbolWToA(PSYMBOL_INFOW SymbolW, PSYMBOL_INFO Symbol)
 {
     // Everything but the name, which is converted.
     Symbol->TypeIndex = SymbolW->TypeIndex;
+    Symbol->info = SymbolW->info; // "Index" in the Windows SDK
     Symbol->Size = SymbolW->Size;
     Symbol->ModBase = SymbolW->ModBase;
     Symbol->Flags = SymbolW->Flags;
@@ -657,10 +658,33 @@ SymbolWToA(PSYMBOL_INFOW SymbolW, PSYMBOL_INFO Symbol)
 }
 
 
-/// Set Symbol's name, and NameLen without the terminator, as dbghelp does.
+// From cvconst.h's SymTagEnum, which mingw-w64 doesn't provide.
+#define MGW_SYMTAG_FUNCTION 5
+#define MGW_SYMTAG_PUBLIC_SYMBOL 10
+
+
+/// Fill in a symbol mgwhelp resolved itself, with its name in CodePage, and
+/// NameLen without the terminator, as dbghelp does.
 static void
-SymbolSetNameW(PSYMBOL_INFOW Symbol, UINT CodePage, const char *name)
+SymbolSetW(PSYMBOL_INFOW Symbol,
+           DWORD64 ModBase,
+           DWORD64 Address,
+           ULONG Tag,
+           UINT CodePage,
+           const char *name)
 {
+    Symbol->TypeIndex = 0;
+    Symbol->Reserved[0] = 0;
+    Symbol->Reserved[1] = 0;
+    Symbol->info = 0; // "Index" in the Windows SDK
+    Symbol->Size = 0;
+    Symbol->ModBase = ModBase;
+    Symbol->Flags = 0;
+    Symbol->Value = 0;
+    Symbol->Address = Address;
+    Symbol->Register = 0;
+    Symbol->Scope = 0;
+    Symbol->Tag = Tag;
     Symbol->NameLen = copyTruncated(toWide(CodePage, name), Symbol->Name, Symbol->MaxNameLen);
 }
 
@@ -698,8 +722,10 @@ LineWToA(PIMAGEHLP_LINEW64 LineW, PIMAGEHLP_LINE64 Line)
     // therefore the static buffer should be safe.
     static std::string FileName;
     FileName = toNarrow(CP_ACP, LineW->FileName);
+    Line->Key = LineW->Key;
     Line->FileName = &FileName[0];
     Line->LineNumber = LineW->LineNumber;
+    Line->Address = LineW->Address;
 }
 
 
@@ -853,7 +879,7 @@ makeInlineContext(DWORD FrameIndex)
 
 
 static std::vector<dwarf_frame_info>
-mgwhelp_find_frames(HANDLE hProcess, DWORD64 Address)
+mgwhelp_find_frames(HANDLE hProcess, DWORD64 Address, PDWORD64 pModBase = nullptr)
 {
     DWORD64 Offset;
     mgwhelp_module *module = mgwhelp_find_module(hProcess, Address, &Offset);
@@ -861,12 +887,19 @@ mgwhelp_find_frames(HANDLE hProcess, DWORD64 Address)
     if (!module || !module->dwarf) {
         return {};
     }
+    if (pModBase) {
+        *pModBase = module->Base;
+    }
     return dwarf_find_frames(module->dwarf, module->LoadedImageName, module->Base, Address);
 }
 
 
 static BOOL
-dwarf_fill_symbol(const dwarf_frame_info &frame, PDWORD64 Displacement, PSYMBOL_INFOW Symbol)
+dwarf_fill_symbol(const dwarf_frame_info &frame,
+                  DWORD64 ModBase,
+                  DWORD64 Address,
+                  PDWORD64 Displacement,
+                  PSYMBOL_INFOW Symbol)
 {
     if (frame.functionname.empty()) {
         return FALSE;
@@ -879,7 +912,7 @@ dwarf_fill_symbol(const dwarf_frame_info &frame, PDWORD64 Displacement, PSYMBOL_
             name = output_buffer;
         }
     }
-    SymbolSetNameW(Symbol, CP_UTF8, name);
+    SymbolSetW(Symbol, ModBase, Address - frame.offset_addr, MGW_SYMTAG_FUNCTION, CP_UTF8, name);
     if (name != frame.functionname.c_str()) {
         free((void *)name);
     }
@@ -891,7 +924,10 @@ dwarf_fill_symbol(const dwarf_frame_info &frame, PDWORD64 Displacement, PSYMBOL_
 
 
 static BOOL
-dwarf_fill_line(const dwarf_frame_info &frame, PDWORD pdwDisplacement, PIMAGEHLP_LINEW64 Line)
+dwarf_fill_line(const dwarf_frame_info &frame,
+                DWORD64 Address,
+                PDWORD pdwDisplacement,
+                PIMAGEHLP_LINEW64 Line)
 {
     if (frame.filename.empty()) {
         return FALSE;
@@ -900,8 +936,10 @@ dwarf_fill_line(const dwarf_frame_info &frame, PDWORD pdwDisplacement, PIMAGEHLP
     // See LineWToA() on why a static buffer is fine.
     static std::wstring FileName;
     FileName = frame.filename;
+    Line->Key = nullptr;
     Line->FileName = &FileName[0];
     Line->LineNumber = frame.line;
+    Line->Address = Address - frame.line_offset_addr;
 
     if (pdwDisplacement) {
         *pdwDisplacement = frame.line_offset_addr;
@@ -916,8 +954,10 @@ MgwSymFromAddrW(HANDLE hProcess, DWORD64 Address, PDWORD64 Displacement, PSYMBOL
     DWORD dwOptions = SymGetOptions();
 
     // search DWARF symbols first, since we support modules without .debug_aranges
-    std::vector<dwarf_frame_info> frames = mgwhelp_find_frames(hProcess, Address);
-    if (!frames.empty() && dwarf_fill_symbol(frames.back(), Displacement, Symbol)) {
+    DWORD64 ModBase = 0;
+    std::vector<dwarf_frame_info> frames = mgwhelp_find_frames(hProcess, Address, &ModBase);
+    if (!frames.empty() &&
+        dwarf_fill_symbol(frames.back(), ModBase, Address, Displacement, Symbol)) {
         return TRUE;
     }
 
@@ -926,7 +966,8 @@ MgwSymFromAddrW(HANDLE hProcess, DWORD64 Address, PDWORD64 Displacement, PSYMBOL
 
     if (module && module->lpFileBase) {
         std::string symbol_name;
-        if (pe_find_symbol(module, Offset, symbol_name, Displacement)) {
+        DWORD64 SymbolDisplacement = 0;
+        if (pe_find_symbol(module, Offset, symbol_name, &SymbolDisplacement)) {
             const char *name = symbol_name.c_str();
             char *output_buffer = NULL;
             if (dwOptions & SYMOPT_UNDNAME) {
@@ -935,8 +976,12 @@ MgwSymFromAddrW(HANDLE hProcess, DWORD64 Address, PDWORD64 Displacement, PSYMBOL
                     name = output_buffer;
                 }
             }
-            SymbolSetNameW(Symbol, CP_ACP, name);
+            SymbolSetW(Symbol, module->Base, Address - SymbolDisplacement,
+                       MGW_SYMTAG_PUBLIC_SYMBOL, CP_ACP, name);
             free(output_buffer);
+            if (Displacement) {
+                *Displacement = SymbolDisplacement;
+            }
             return TRUE;
         }
     }
@@ -952,7 +997,7 @@ MgwSymGetLineFromAddrW64(HANDLE hProcess,
                          PIMAGEHLP_LINEW64 Line)
 {
     std::vector<dwarf_frame_info> frames = mgwhelp_find_frames(hProcess, dwAddr);
-    if (!frames.empty() && dwarf_fill_line(frames.back(), pdwDisplacement, Line)) {
+    if (!frames.empty() && dwarf_fill_line(frames.back(), dwAddr, pdwDisplacement, Line)) {
         return TRUE;
     }
 
@@ -1039,14 +1084,15 @@ MgwSymFromInlineContextW(HANDLE hProcess,
         return MgwSymFromAddrW(hProcess, Address, Displacement, Symbol);
     }
 
-    std::vector<dwarf_frame_info> frames = mgwhelp_find_frames(hProcess, Address);
+    DWORD64 ModBase = 0;
+    std::vector<dwarf_frame_info> frames = mgwhelp_find_frames(hProcess, Address, &ModBase);
     if (!frames.empty()) {
         DWORD FrameIndex = inlineContextFrameIndex(InlineContext);
         if (FrameIndex >= frames.size() - 1) {
             SetLastError(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        return dwarf_fill_symbol(frames[FrameIndex], Displacement, Symbol);
+        return dwarf_fill_symbol(frames[FrameIndex], ModBase, Address, Displacement, Symbol);
     }
 
     return SymFromInlineContextW(hProcess, Address, InlineContext, Displacement, Symbol);
@@ -1072,7 +1118,7 @@ MgwSymGetLineFromInlineContextW(HANDLE hProcess,
             SetLastError(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        return dwarf_fill_line(frames[FrameIndex], pdwDisplacement, Line);
+        return dwarf_fill_line(frames[FrameIndex], dwAddr, pdwDisplacement, Line);
     }
 
     return SymGetLineFromInlineContextW(hProcess, dwAddr, InlineContext, qwModuleBaseAddress,
