@@ -249,6 +249,51 @@ pe_load_section(void *obj, Dwarf_Unsigned section_index, Dwarf_Small **return_da
 }
 
 
+/*
+ * Check a separate debug file against the CRC-32 its .gnu_debuglink records,
+ * as binutils computes it.
+ *
+ * https://sourceware.org/gdb/current/onlinedocs/gdb.html/Separate-Debug-Files.html
+ */
+static bool
+debuglink_crc_matches(HANDLE hFile, uint32_t expected)
+{
+    static uint32_t table[256];
+    if (!table[1]) {
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k) {
+                c = (c & 1) ? 0xedb88320U ^ (c >> 1) : c >> 1;
+            }
+            table[i] = c;
+        }
+    }
+
+    LARGE_INTEGER FileSize;
+    if (!GetFileSizeEx(hFile, &FileSize) || FileSize.QuadPart <= 0 ||
+        (ULONGLONG)FileSize.QuadPart > (SIZE_T)-1) {
+        return false;
+    }
+    HANDLE hFileMapping = CreateFileMapping(hFile, NULL, PAGE_READONLY, 0, 0, NULL);
+    if (!hFileMapping) {
+        return false;
+    }
+    const BYTE *pData = (const BYTE *)MapViewOfFile(hFileMapping, FILE_MAP_READ, 0, 0, 0);
+    CloseHandle(hFileMapping);
+    if (!pData) {
+        return false;
+    }
+
+    uint32_t crc = 0xffffffffU;
+    for (SIZE_T i = 0; i < (SIZE_T)FileSize.QuadPart; ++i) {
+        crc = table[(crc ^ pData[i]) & 0xff] ^ (crc >> 8);
+    }
+    UnmapViewOfFile(pData);
+
+    return ~crc == expected;
+}
+
+
 static const Dwarf_Obj_Access_Methods_a pe_methods = {
     pe_get_section_info,
     pe_get_byte_order,
@@ -345,9 +390,17 @@ mgwhelp_dwarf_pe_init(HANDLE hFile,
             if (DW_DLV_OK != pe_load_section(pe_obj, section_index, &data, &err)) {
                 continue;
             }
-            // debuglink is an ASCII filename from the .gnu_debuglink DWARF section
-            if (strnlen((const char *)data, doas.as_size) == doas.as_size) {
+            // debuglink is an ASCII filename from the .gnu_debuglink DWARF section,
+            // padded to 4 bytes, then followed by the CRC-32 of the debug file
+            size_t cbDebuglink = strnlen((const char *)data, doas.as_size);
+            if (cbDebuglink == doas.as_size) {
                 continue;
+            }
+            size_t crcOffset = (cbDebuglink + 4) & ~(size_t)3;
+            bool bHaveCrc = crcOffset + sizeof(uint32_t) <= doas.as_size;
+            uint32_t crc = 0;
+            if (bHaveCrc) {
+                memcpy(&crc, data + crcOffset, sizeof crc);
             }
             const char *debuglink = (const char *)data;
             int wlen = MultiByteToWideChar(CP_UTF8, 0, debuglink, -1, nullptr, 0);
@@ -381,6 +434,9 @@ mgwhelp_dwarf_pe_init(HANDLE hFile,
                                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
                 if (hFile == INVALID_HANDLE_VALUE) {
                     OutputDebug("MGWHELP: %ls - not found\n", debugImageStr);
+                } else if (bHaveCrc && !debuglink_crc_matches(hFile, crc)) {
+                    OutputDebug("MGWHELP: %ls - CRC mismatch\n", debugImageStr);
+                    CloseHandle(hFile);
                 } else {
                     res = mgwhelp_dwarf_pe_init(hFile, debugImageStr, errhand, errarg, ret_dbg,
                                                 error);
