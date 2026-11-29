@@ -143,9 +143,10 @@ mgwhelp_pe_string(const struct mgwhelp_pe_symbol_table *pTable, DWORD Offset)
 
 
 struct pe_access_object_t {
-    HANDLE hFileMapping;
     SIZE_T nFileSize;
     PBYTE lpFileBase;
+    // Whether lpFileBase is a view of a debug file this object must unmap.
+    bool bOwnView;
     PIMAGE_NT_HEADERS pNtHeaders;
     PIMAGE_SECTION_HEADER Sections;
     // Section names, with long names looked up in the string table.
@@ -259,7 +260,7 @@ pe_load_section(void *obj, Dwarf_Unsigned section_index, Dwarf_Small **return_da
  * https://sourceware.org/gdb/current/onlinedocs/gdb.html/Separate-Debug-Files.html
  */
 static bool
-debuglink_crc_matches(HANDLE hFile, uint32_t expected)
+debuglink_crc_matches(const BYTE *pData, SIZE_T cbData, uint32_t expected)
 {
     static uint32_t table[256];
     if (!table[1]) {
@@ -272,28 +273,40 @@ debuglink_crc_matches(HANDLE hFile, uint32_t expected)
         }
     }
 
-    LARGE_INTEGER FileSize;
-    if (!GetFileSizeEx(hFile, &FileSize) || FileSize.QuadPart <= 0 ||
-        (ULONGLONG)FileSize.QuadPart > (SIZE_T)-1) {
-        return false;
-    }
-    HANDLE hFileMapping = CreateFileMapping(hFile, NULL, PAGE_READONLY, 0, 0, NULL);
-    if (!hFileMapping) {
-        return false;
-    }
-    const BYTE *pData = (const BYTE *)MapViewOfFile(hFileMapping, FILE_MAP_READ, 0, 0, 0);
-    CloseHandle(hFileMapping);
-    if (!pData) {
-        return false;
-    }
-
     uint32_t crc = 0xffffffffU;
-    for (SIZE_T i = 0; i < (SIZE_T)FileSize.QuadPart; ++i) {
+    for (SIZE_T i = 0; i < cbData; ++i) {
         crc = table[(crc ^ pData[i]) & 0xff] ^ (crc >> 8);
     }
-    UnmapViewOfFile(pData);
 
     return ~crc == expected;
+}
+
+
+/// Map a whole file for reading, or return NULL.
+static PBYTE
+map_file(const wchar_t *szFileName, SIZE_T *pnFileSize)
+{
+    HANDLE hFile = CreateFileW(szFileName, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL, 0);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        return NULL;
+    }
+
+    PBYTE lpFileBase = NULL;
+    LARGE_INTEGER FileSize;
+    if (GetFileSizeEx(hFile, &FileSize) && FileSize.QuadPart > 0 &&
+        (ULONGLONG)FileSize.QuadPart <= (SIZE_T)-1) {
+        HANDLE hFileMapping = CreateFileMapping(hFile, NULL, PAGE_READONLY, 0, 0, NULL);
+        if (hFileMapping) {
+            // The view keeps the mapping alive.
+            lpFileBase = (PBYTE)MapViewOfFile(hFileMapping, FILE_MAP_READ, 0, 0, 0);
+            CloseHandle(hFileMapping);
+            *pnFileSize = (SIZE_T)FileSize.QuadPart;
+        }
+    }
+
+    CloseHandle(hFile);
+    return lpFileBase;
 }
 
 
@@ -309,45 +322,36 @@ static const Dwarf_Obj_Access_Methods_a pe_methods = {
 };
 
 
-int
-mgwhelp_dwarf_pe_init(HANDLE hFile,
-                      const wchar_t *image,
-                      Dwarf_Handler errhand,
-                      Dwarf_Ptr errarg,
-                      Dwarf_Debug *ret_dbg,
-                      Dwarf_Error *error)
+/*
+ * Open the DWARF information of the image mapped at lpFileBase, unmapping it
+ * when done if bOwnView.
+ */
+static int
+pe_dwarf_init(PBYTE lpFileBase,
+              SIZE_T nFileSize,
+              bool bOwnView,
+              const wchar_t *image,
+              Dwarf_Handler errhand,
+              Dwarf_Ptr errarg,
+              Dwarf_Debug *ret_dbg,
+              Dwarf_Error *error)
 {
     int res = DW_DLV_ERROR;
     pe_access_object_t *pe_obj;
-    DWORD dwFileSizeHi;
-    DWORD dwFileSizeLo;
     Dwarf_Unsigned section_count;
     struct mgwhelp_pe_symbol_table SymbolTable;
 
     /* Initialize the internal struct */
     pe_obj = new (std::nothrow) pe_access_object_t{};
     if (!pe_obj) {
-        goto no_internals;
+        if (bOwnView) {
+            UnmapViewOfFile(lpFileBase);
+        }
+        return res;
     }
-
-    pe_obj->hFileMapping = CreateFileMapping(hFile, NULL, PAGE_READONLY, 0, 0, NULL);
-    if (!pe_obj->hFileMapping) {
-        goto no_file_mapping;
-    }
-
-    pe_obj->lpFileBase = (PBYTE)MapViewOfFile(pe_obj->hFileMapping, FILE_MAP_READ, 0, 0, 0);
-    if (!pe_obj->lpFileBase) {
-        goto no_view_of_file;
-    }
-
-    dwFileSizeHi = 0;
-    dwFileSizeLo = GetFileSize(hFile, &dwFileSizeHi);
-    pe_obj->nFileSize = dwFileSizeLo;
-#ifdef _WIN64
-    pe_obj->nFileSize |= (SIZE_T)dwFileSizeHi << 32;
-#else
-    assert(dwFileSizeHi == 0);
-#endif
+    pe_obj->lpFileBase = lpFileBase;
+    pe_obj->nFileSize = nFileSize;
+    pe_obj->bOwnView = bOwnView;
 
     pe_obj->pNtHeaders = mgwhelp_pe_nt_headers(pe_obj->lpFileBase, pe_obj->nFileSize);
     if (!pe_obj->pNtHeaders) {
@@ -428,22 +432,21 @@ mgwhelp_dwarf_pe_init(HANDLE hFile,
             imageDir.append(L".debug\\");
             debugSearchDirs.emplace_back(imageDir);
 
-            HANDLE hFile = INVALID_HANDLE_VALUE;
             for (auto const &debugSearchDir : debugSearchDirs) {
                 std::wstring debugImage(debugSearchDir);
                 debugImage.append(wDebuglink);
                 const wchar_t *debugImageStr = debugImage.c_str();
-                hFile = CreateFileW(debugImageStr, GENERIC_READ, FILE_SHARE_READ, NULL,
-                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
-                if (hFile == INVALID_HANDLE_VALUE) {
+                SIZE_T nDebugFileSize = 0;
+                PBYTE lpDebugFileBase = map_file(debugImageStr, &nDebugFileSize);
+                if (!lpDebugFileBase) {
                     OutputDebug("MGWHELP: %ls - not found\n", debugImageStr);
-                } else if (bHaveCrc && !debuglink_crc_matches(hFile, crc)) {
+                } else if (bHaveCrc &&
+                           !debuglink_crc_matches(lpDebugFileBase, nDebugFileSize, crc)) {
                     OutputDebug("MGWHELP: %ls - CRC mismatch\n", debugImageStr);
-                    CloseHandle(hFile);
+                    UnmapViewOfFile(lpDebugFileBase);
                 } else {
-                    res = mgwhelp_dwarf_pe_init(hFile, debugImageStr, errhand, errarg, ret_dbg,
-                                                error);
-                    CloseHandle(hFile);
+                    res = pe_dwarf_init(lpDebugFileBase, nDebugFileSize, true, debugImageStr,
+                                        errhand, errarg, ret_dbg, error);
                     break;
                 }
             }
@@ -481,13 +484,24 @@ mgwhelp_dwarf_pe_init(HANDLE hFile,
     }
 
 no_intfc:
-    UnmapViewOfFile(pe_obj->lpFileBase);
-no_view_of_file:
-    CloseHandle(pe_obj->hFileMapping);
-no_file_mapping:
+    if (pe_obj->bOwnView) {
+        UnmapViewOfFile(pe_obj->lpFileBase);
+    }
     delete pe_obj;
-no_internals:
     return res;
+}
+
+
+int
+mgwhelp_dwarf_pe_init(PBYTE lpFileBase,
+                      SIZE_T nFileSize,
+                      const wchar_t *image,
+                      Dwarf_Handler errhand,
+                      Dwarf_Ptr errarg,
+                      Dwarf_Debug *ret_dbg,
+                      Dwarf_Error *error)
+{
+    return pe_dwarf_init(lpFileBase, nFileSize, false, image, errhand, errarg, ret_dbg, error);
 }
 
 
@@ -497,8 +511,9 @@ dwarf_pe_finish(Dwarf_Debug dbg, Dwarf_Error *error)
     Dwarf_Obj_Access_Interface_a *intfc = dbg->de_obj_file;
     pe_access_object_t *pe_obj = (pe_access_object_t *)intfc->ai_object;
     free(intfc);
-    UnmapViewOfFile(pe_obj->lpFileBase);
-    CloseHandle(pe_obj->hFileMapping);
+    if (pe_obj->bOwnView) {
+        UnmapViewOfFile(pe_obj->lpFileBase);
+    }
     delete pe_obj;
     if (error) {
         *error = nullptr;
@@ -554,16 +569,15 @@ dwarf_pe_init(const wchar_t *image,
         *imagebase = 0;
     }
 
-    HANDLE hFile = CreateFileW(image, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
-                               FILE_ATTRIBUTE_NORMAL, 0);
-    if (hFile == INVALID_HANDLE_VALUE) {
+    SIZE_T nFileSize = 0;
+    PBYTE lpFileBase = map_file(image, &nFileSize);
+    if (!lpFileBase) {
         OutputDebug("MGWHELP: %ls - file not found\n", image);
         return DW_DLV_ERROR;
     }
 
-    // The file mapping keeps the file open.
-    int res = mgwhelp_dwarf_pe_init(hFile, image, errhand, errarg, ret_dbg, error);
-    CloseHandle(hFile);
+    // The Dwarf_Debug owns the view, and unmaps it in dwarf_pe_finish().
+    int res = pe_dwarf_init(lpFileBase, nFileSize, true, image, errhand, errarg, ret_dbg, error);
 
     if (res == DW_DLV_OK && imagebase) {
         auto pe_obj = (pe_access_object_t *)(*ret_dbg)->de_obj_file->ai_object;

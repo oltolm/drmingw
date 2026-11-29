@@ -70,8 +70,14 @@ PCSTR
 mgwhelp_pe_string(const struct mgwhelp_pe_symbol_table *pTable, DWORD Offset);
 
 
+/*
+ * Open the DWARF information of the PE image mapped at lpFileBase, or of the
+ * separate debug file its .gnu_debuglink section names.  The mapping must stay
+ * valid until dwarf_pe_finish().
+ */
 int
-mgwhelp_dwarf_pe_init(HANDLE hFile,
+mgwhelp_dwarf_pe_init(PBYTE lpFileBase,
+                      SIZE_T nFileSize,
                       const wchar_t *image,
                       Dwarf_Handler errhand,
                       Dwarf_Ptr errarg,
