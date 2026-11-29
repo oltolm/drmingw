@@ -360,12 +360,17 @@ mgwhelp_module_create(struct mgwhelp_process *process, HANDLE hFile, PCWSTR Imag
 
 no_view_of_file:
     CloseHandle(module->hFileMapping);
+    module->hFileMapping = NULL;
 no_file_mapping:
     if (bOwnFile) {
         CloseHandle(hFile);
     }
 no_module_name:
-    free(module);
+    // Remember the module without symbols, so that lookups don't retry
+    // opening it every time.
+    module->next = process->modules;
+    process->modules = module;
+    return module;
 no_module:
     return NULL;
 }
@@ -380,8 +385,10 @@ mgwhelp_module_destroy(struct mgwhelp_module *module)
         mgwhelp_dwarf_pe_finish(module->dbg, &error);
     }
 
-    UnmapViewOfFile(module->lpFileBase);
-    CloseHandle(module->hFileMapping);
+    if (module->lpFileBase) {
+        UnmapViewOfFile(module->lpFileBase);
+        CloseHandle(module->hFileMapping);
+    }
     free(module);
 }
 
@@ -409,6 +416,38 @@ mgwhelp_module_lookup(HANDLE hProcess, HANDLE hFile, PCWSTR ImageName, DWORD64 B
     }
 
     return mgwhelp_module_create(process, hFile, ImageName, Base);
+}
+
+
+/// Forget the module at Base, if any.
+static void
+mgwhelp_module_remove(struct mgwhelp_process *process, DWORD64 Base)
+{
+    struct mgwhelp_module **link = &process->modules;
+    while (*link) {
+        struct mgwhelp_module *module = *link;
+        if (module->Base == Base) {
+            *link = module->next;
+            mgwhelp_module_destroy(module);
+            return;
+        }
+        link = &module->next;
+    }
+}
+
+
+/*
+ * Register a module being loaded at Base, retrying one that couldn't be opened
+ * before, now that the caller may have given its file or name.
+ */
+static void
+mgwhelp_module_load(HANDLE hProcess, HANDLE hFile, PCWSTR ImageName, DWORD64 Base)
+{
+    struct mgwhelp_module *module = mgwhelp_module_lookup(hProcess, hFile, ImageName, Base);
+    if (module && !module->lpFileBase) {
+        mgwhelp_module_remove(mgwhelp_process_lookup(hProcess), Base);
+        mgwhelp_module_lookup(hProcess, hFile, ImageName, Base);
+    }
 }
 
 
@@ -525,7 +564,7 @@ MgwSymLoadModuleEx(HANDLE hProcess,
             MultiByteToWideChar(CP_ACP, 0, ImageName, -1, ImageNameBuf, _countof(ImageNameBuf));
             ImageNameW = ImageNameBuf;
         }
-        mgwhelp_module_lookup(hProcess, hFile, ImageNameW, BaseOfDll);
+        mgwhelp_module_load(hProcess, hFile, ImageNameW, BaseOfDll);
     }
 
     SetLastError(dwLastError);
@@ -549,7 +588,7 @@ MgwSymLoadModuleExW(HANDLE hProcess,
     DWORD dwLastError = GetLastError();
 
     if (BaseOfDll) {
-        mgwhelp_module_lookup(hProcess, hFile, ImageName, BaseOfDll);
+        mgwhelp_module_load(hProcess, hFile, ImageName, BaseOfDll);
     }
 
     SetLastError(dwLastError);
@@ -563,16 +602,7 @@ MgwSymUnloadModule64(HANDLE hProcess, DWORD64 BaseOfDll)
     // Forget the module, as another one may be loaded at the same address.
     struct mgwhelp_process *process = mgwhelp_process_lookup(hProcess);
     if (process) {
-        struct mgwhelp_module **link = &process->modules;
-        while (*link) {
-            struct mgwhelp_module *module = *link;
-            if (module->Base == BaseOfDll) {
-                *link = module->next;
-                mgwhelp_module_destroy(module);
-                break;
-            }
-            link = &module->next;
-        }
+        mgwhelp_module_remove(process, BaseOfDll);
     }
 
     return SymUnloadModule64(hProcess, BaseOfDll);
@@ -605,8 +635,10 @@ GetModuleBase(HANDLE hProcess, DWORD64 dwAddress)
         }
     }
 
+    // Only image mappings are modules; not heap or JIT code, for example.
     MEMORY_BASIC_INFORMATION Buffer;
-    if (VirtualQueryEx(hProcess, (LPCVOID)(UINT_PTR)dwAddress, &Buffer, sizeof Buffer) != 0) {
+    if (VirtualQueryEx(hProcess, (LPCVOID)(UINT_PTR)dwAddress, &Buffer, sizeof Buffer) != 0 &&
+        Buffer.Type == MEM_IMAGE) {
         return (DWORD64)(UINT_PTR)Buffer.AllocationBase;
     }
 
