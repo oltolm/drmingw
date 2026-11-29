@@ -463,6 +463,16 @@ main(int argc, char **argv)
         checkUnDecorate(MANGLED_EXPORT_C, UNDNAME_NAME_ONLY, "test_mgwhelp_ns::export_c");
         checkUnDecorate(MANGLED_EXPORT_C, UNDNAME_NO_ARGUMENTS, "test_mgwhelp_ns::export_c");
 
+        // Unloading must drop mgwhelp's copy of the module, which is then
+        // reopened on the next lookup.
+        DWORD64 BaseOfExe = (DWORD64)(UINT_PTR)GetModuleHandleA(NULL);
+        ok = SymUnloadModule64(hProcess, BaseOfExe);
+        test_line(ok, "SymUnloadModule64()");
+        if (!ok) {
+            test_diagnostic_last_error();
+        }
+        checkSym(hProcess, (PVOID)&foo, "foo", 0);
+
         ok = SymCleanup(hProcess);
         test_line(ok, "SymCleanup()");
         if (!ok) {
