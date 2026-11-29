@@ -513,10 +513,10 @@ MgwSymLoadModuleEx(HANDLE hProcess,
                    PMODLOAD_DATA Data,
                    DWORD Flags)
 {
-    DWORD dwRet;
-
-    dwRet =
+    DWORD64 dwRet =
         SymLoadModuleEx(hProcess, hFile, ImageName, ModuleName, BaseOfDll, DllSize, Data, Flags);
+    // Callers check GetLastError() when dwRet is 0.
+    DWORD dwLastError = GetLastError();
 
     if (BaseOfDll) {
         wchar_t ImageNameBuf[MAX_PATH];
@@ -528,6 +528,7 @@ MgwSymLoadModuleEx(HANDLE hProcess,
         mgwhelp_module_lookup(hProcess, hFile, ImageNameW, BaseOfDll);
     }
 
+    SetLastError(dwLastError);
     return dwRet;
 }
 
@@ -542,15 +543,16 @@ MgwSymLoadModuleExW(HANDLE hProcess,
                     PMODLOAD_DATA Data,
                     DWORD Flags)
 {
-    DWORD dwRet;
-
-    dwRet =
+    DWORD64 dwRet =
         SymLoadModuleExW(hProcess, hFile, ImageName, ModuleName, BaseOfDll, DllSize, Data, Flags);
+    // Callers check GetLastError() when dwRet is 0.
+    DWORD dwLastError = GetLastError();
 
     if (BaseOfDll) {
         mgwhelp_module_lookup(hProcess, hFile, ImageName, BaseOfDll);
     }
 
+    SetLastError(dwLastError);
     return dwRet;
 }
 
