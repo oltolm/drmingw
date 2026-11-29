@@ -28,6 +28,8 @@
 #include <windows.h>
 #include <psapi.h>
 
+#include <algorithm>
+#include <string>
 #include <vector>
 
 #include "dwarfstack.h"
@@ -226,6 +228,55 @@ pe_find_symbol(struct mgwhelp_module *module,
     }
 
     return bRet;
+}
+
+
+/// Copy s to dst, cut short to fit cch characters with the terminator.
+/// Returns the number of characters copied, without the terminator.
+template <class Char>
+static ULONG
+copyTruncated(const std::basic_string<Char> &s, Char *dst, size_t cch)
+{
+    if (cch == 0) {
+        return 0;
+    }
+    size_t n = std::min(s.size(), cch - 1);
+    // Don't split a UTF-16 surrogate pair.
+    if (sizeof(Char) == sizeof(WCHAR) && n > 0 && n < s.size() && s[n - 1] >= 0xd800 &&
+        s[n - 1] <= 0xdbff) {
+        --n;
+    }
+    memcpy(dst, s.data(), n * sizeof(Char));
+    dst[n] = 0;
+    return (ULONG)n;
+}
+
+
+static std::wstring
+toWide(UINT CodePage, const char *s)
+{
+    int n = MultiByteToWideChar(CodePage, 0, s, -1, nullptr, 0);
+    if (n <= 0) {
+        return {};
+    }
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(CodePage, 0, s, -1, &w[0], n);
+    w.resize(n - 1);
+    return w;
+}
+
+
+static std::string
+toNarrow(UINT CodePage, const wchar_t *s)
+{
+    int n = WideCharToMultiByte(CodePage, 0, s, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 0) {
+        return {};
+    }
+    std::string a(n, '\0');
+    WideCharToMultiByte(CodePage, 0, s, -1, &a[0], n, nullptr, nullptr);
+    a.resize(n - 1);
+    return a;
 }
 
 
@@ -718,11 +769,12 @@ MgwUnDecorateSymbolName(PCSTR DecoratedName,
     wchar_t UnDecoratedNameW[1024];
 
     MultiByteToWideChar(CP_ACP, 0, DecoratedName, -1, DecoratedNameW, _countof(DecoratedNameW));
-    int len = MgwUnDecorateSymbolNameW(DecoratedNameW, UnDecoratedNameW, _countof(UnDecoratedNameW),
-                                       Flags);
-    len = WideCharToMultiByte(CP_ACP, 0, UnDecoratedNameW, len, UnDecoratedName, UndecoratedLength,
-                              nullptr, nullptr);
-    return len;
+    DWORD len = MgwUnDecorateSymbolNameW(DecoratedNameW, UnDecoratedNameW,
+                                         _countof(UnDecoratedNameW), Flags);
+    if (len == 0) {
+        return 0;
+    }
+    return copyTruncated(toNarrow(CP_ACP, UnDecoratedNameW), UnDecoratedName, UndecoratedLength);
 }
 
 
@@ -913,8 +965,9 @@ MgwUnDecorateSymbolNameW(PCWSTR DecoratedName,
 
     char *output_buffer = demangle(DecoratedNameA, Flags);
     if (output_buffer) {
-        int len =
-            MultiByteToWideChar(CP_UTF8, 0, output_buffer, -1, UnDecoratedName, UndecoratedLength);
+        // Like dbghelp, return the length without the terminator.
+        DWORD len =
+            copyTruncated(toWide(CP_UTF8, output_buffer), UnDecoratedName, UndecoratedLength);
         free(output_buffer);
         return len;
     }

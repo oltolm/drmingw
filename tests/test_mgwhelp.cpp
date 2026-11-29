@@ -23,6 +23,7 @@
 
 #include <assert.h>
 #include <stdlib.h>
+#include <wchar.h>
 
 #include <windows.h>
 #include <dbghelp.h>
@@ -319,6 +320,33 @@ checkInlined(HANDLE hProcess,
 }
 
 
+static void
+checkUnDecorate(const char *szDecorated, DWORD Flags, const char *szExpected)
+{
+    char buf[64];
+    memset(buf, 'X', sizeof buf);
+    DWORD len = UnDecorateSymbolName(szDecorated, buf, sizeof buf, Flags);
+    bool ok = len == strlen(szExpected) && memchr(buf, 0, sizeof buf) &&
+              strcmp(buf, szExpected) == 0;
+    test_line(ok, "UnDecorateSymbolName(\"%s\")", szDecorated);
+    if (!ok) {
+        buf[sizeof buf - 1] = 0;
+        test_diagnostic("returned %lu, \"%s\" != \"%s\"", len, buf, szExpected);
+    }
+
+    wchar_t wDecorated[64];
+    wchar_t wbuf[64];
+    MultiByteToWideChar(CP_ACP, 0, szDecorated, -1, wDecorated, _countof(wDecorated));
+    wmemset(wbuf, L'X', _countof(wbuf));
+    len = UnDecorateSymbolNameW(wDecorated, wbuf, _countof(wbuf), Flags);
+    ok = len == strlen(szExpected) && wmemchr(wbuf, 0, _countof(wbuf));
+    test_line(ok, "UnDecorateSymbolNameW(\"%s\")", szDecorated);
+    if (!ok) {
+        test_diagnostic("returned %lu, expected %u", len, (unsigned)strlen(szExpected));
+    }
+}
+
+
 static const DWORD inlined_line = __LINE__ + 4;
 static inline __attribute__ ((always_inline)) void
 inlined(HANDLE hProcess, DWORD dwCallerLine)
@@ -348,6 +376,10 @@ main(int argc, char **argv)
         test_line(GetProcAddress(hMgwHelpDll, "SymGetOptions") != NULL, "GetProcAddress(\"SymGetOptions\")");
         test_line(GetProcAddress(hMgwHelpDll, "SymGetOptions@0") == NULL, "!GetProcAddress(\"SymGetOptions\")");
     }
+
+    // Names demangled by mgwhelp, and passed through to DbgHelp
+    checkUnDecorate("_Z3fooi", 0, "foo(int)");
+    checkUnDecorate("main", 0, "main");
 
     ok = SymInitialize(hProcess, "", TRUE);
     test_line(ok, "SymInitialize()");
