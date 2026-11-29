@@ -30,6 +30,46 @@ extern "C" {
 #endif
 
 
+/*
+ * Validate the headers of a PE image mapped at lpFileBase, nFileSize bytes
+ * long, and return its NT headers, or NULL if it's not a well-formed PE file.
+ * On success the optional header fields up to the data directories, and the
+ * section headers, are known to lie within the file.
+ */
+PIMAGE_NT_HEADERS
+mgwhelp_pe_nt_headers(PBYTE lpFileBase, SIZE_T nFileSize);
+
+
+/*
+ * COFF symbol table, which MinGW linkers leave in images.
+ */
+struct mgwhelp_pe_symbol_table {
+    PIMAGE_SYMBOL pSymbols;
+    DWORD NumberOfSymbols;
+
+    // NULL if the string table is missing or malformed.
+    PCSTR pStrings;
+    DWORD cbStrings;
+};
+
+/*
+ * Locate the COFF symbol table of a validated image.  Returns FALSE if there's
+ * none, or it extends beyond the file.
+ */
+BOOL
+mgwhelp_pe_symbol_table(PBYTE lpFileBase,
+                        SIZE_T nFileSize,
+                        PIMAGE_NT_HEADERS pNtHeaders,
+                        struct mgwhelp_pe_symbol_table *pTable);
+
+/*
+ * Return the string at Offset in the string table, or NULL if Offset or the
+ * string are out of bounds.
+ */
+PCSTR
+mgwhelp_pe_string(const struct mgwhelp_pe_symbol_table *pTable, DWORD Offset);
+
+
 int
 mgwhelp_dwarf_pe_init(HANDLE hFile,
                       const wchar_t *image,

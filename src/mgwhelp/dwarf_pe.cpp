@@ -21,7 +21,10 @@
 #include "dwarf_pe.h"
 
 #include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <windows.h>
 
@@ -37,18 +40,117 @@
 #include "paths.h"
 
 
-typedef struct {
+PIMAGE_NT_HEADERS
+mgwhelp_pe_nt_headers(PBYTE lpFileBase, SIZE_T nFileSize)
+{
+    if (!lpFileBase || nFileSize < sizeof(IMAGE_DOS_HEADER)) {
+        return NULL;
+    }
+
+    PIMAGE_DOS_HEADER pDosHeader = (PIMAGE_DOS_HEADER)lpFileBase;
+    if (pDosHeader->e_magic != IMAGE_DOS_SIGNATURE || pDosHeader->e_lfanew < 0) {
+        return NULL;
+    }
+
+    // Signature, file header, and optional header magic
+    uint64_t ntOffset = (DWORD)pDosHeader->e_lfanew;
+    if (ntOffset + offsetof(IMAGE_NT_HEADERS, OptionalHeader) + sizeof(WORD) > nFileSize) {
+        return NULL;
+    }
+
+    PIMAGE_NT_HEADERS pNtHeaders = (PIMAGE_NT_HEADERS)(lpFileBase + ntOffset);
+    if (pNtHeaders->Signature != IMAGE_NT_SIGNATURE) {
+        return NULL;
+    }
+
+    size_t cbOptionalHeader;
+    switch (pNtHeaders->OptionalHeader.Magic) {
+    case IMAGE_NT_OPTIONAL_HDR32_MAGIC:
+        cbOptionalHeader = offsetof(IMAGE_OPTIONAL_HEADER32, DataDirectory);
+        break;
+    case IMAGE_NT_OPTIONAL_HDR64_MAGIC:
+        cbOptionalHeader = offsetof(IMAGE_OPTIONAL_HEADER64, DataDirectory);
+        break;
+    default:
+        return NULL;
+    }
+    if (pNtHeaders->FileHeader.SizeOfOptionalHeader < cbOptionalHeader) {
+        return NULL;
+    }
+
+    uint64_t sectionsOffset = ntOffset + offsetof(IMAGE_NT_HEADERS, OptionalHeader) +
+                              pNtHeaders->FileHeader.SizeOfOptionalHeader;
+    uint64_t sectionsEnd = sectionsOffset + (uint64_t)pNtHeaders->FileHeader.NumberOfSections *
+                                                sizeof(IMAGE_SECTION_HEADER);
+    if (sectionsEnd > nFileSize) {
+        return NULL;
+    }
+
+    return pNtHeaders;
+}
+
+
+BOOL
+mgwhelp_pe_symbol_table(PBYTE lpFileBase,
+                        SIZE_T nFileSize,
+                        PIMAGE_NT_HEADERS pNtHeaders,
+                        struct mgwhelp_pe_symbol_table *pTable)
+{
+    ZeroMemory(pTable, sizeof *pTable);
+
+    DWORD PointerToSymbolTable = pNtHeaders->FileHeader.PointerToSymbolTable;
+    DWORD NumberOfSymbols = pNtHeaders->FileHeader.NumberOfSymbols;
+    if (PointerToSymbolTable == 0) {
+        return FALSE;
+    }
+
+    uint64_t symbolsEnd =
+        (uint64_t)PointerToSymbolTable + (uint64_t)NumberOfSymbols * sizeof(IMAGE_SYMBOL);
+    if (symbolsEnd > nFileSize) {
+        return FALSE;
+    }
+
+    pTable->pSymbols = (PIMAGE_SYMBOL)(lpFileBase + PointerToSymbolTable);
+    pTable->NumberOfSymbols = NumberOfSymbols;
+
+    // The string table follows, starting with its size, which counts the size
+    // field itself.
+    DWORD cbStrings;
+    if (symbolsEnd + sizeof cbStrings <= nFileSize) {
+        memcpy(&cbStrings, lpFileBase + symbolsEnd, sizeof cbStrings);
+        if (cbStrings >= sizeof cbStrings && symbolsEnd + cbStrings <= nFileSize) {
+            pTable->pStrings = (PCSTR)(lpFileBase + symbolsEnd);
+            pTable->cbStrings = cbStrings;
+        }
+    }
+
+    return TRUE;
+}
+
+
+PCSTR
+mgwhelp_pe_string(const struct mgwhelp_pe_symbol_table *pTable, DWORD Offset)
+{
+    if (!pTable->pStrings || Offset >= pTable->cbStrings) {
+        return NULL;
+    }
+    PCSTR pString = pTable->pStrings + Offset;
+    if (!memchr(pString, 0, pTable->cbStrings - Offset)) {
+        return NULL;
+    }
+    return pString;
+}
+
+
+struct pe_access_object_t {
     HANDLE hFileMapping;
     SIZE_T nFileSize;
-    union {
-        PBYTE lpFileBase;
-        PIMAGE_DOS_HEADER pDosHeader;
-    };
+    PBYTE lpFileBase;
     PIMAGE_NT_HEADERS pNtHeaders;
     PIMAGE_SECTION_HEADER Sections;
-    PIMAGE_SYMBOL pSymbolTable;
-    PSTR pStringTable;
-} pe_access_object_t;
+    // Section names, with long names looked up in the string table.
+    std::vector<std::string> SectionNames;
+};
 
 
 static int
@@ -67,15 +169,18 @@ pe_get_section_info(void *obj,
         return_section->as_name = "";
     } else {
         PIMAGE_SECTION_HEADER pSection = pe_obj->Sections + section_index - 1;
-        if (pSection->Misc.VirtualSize < pSection->SizeOfRawData) {
-            return_section->as_size = pSection->Misc.VirtualSize;
-        } else {
-            return_section->as_size = pSection->SizeOfRawData;
+        Dwarf_Unsigned size = pSection->SizeOfRawData;
+        if (pSection->Misc.VirtualSize < size) {
+            size = pSection->Misc.VirtualSize;
         }
-        return_section->as_name = (const char *)pSection->Name;
-        if (return_section->as_name[0] == '/') {
-            return_section->as_name = &pe_obj->pStringTable[atoi(&return_section->as_name[1])];
+        // Don't let a truncated file send libdwarf past its end.
+        if (pSection->PointerToRawData >= pe_obj->nFileSize) {
+            size = 0;
+        } else if (size > pe_obj->nFileSize - pSection->PointerToRawData) {
+            size = pe_obj->nFileSize - pSection->PointerToRawData;
         }
+        return_section->as_size = size;
+        return_section->as_name = pe_obj->SectionNames[section_index - 1].c_str();
     }
     return_section->as_link = 0;
     return_section->as_info = 0;
@@ -135,6 +240,9 @@ pe_load_section(void *obj, Dwarf_Unsigned section_index, Dwarf_Small **return_da
         return DW_DLV_NO_ENTRY;
     } else {
         PIMAGE_SECTION_HEADER pSection = pe_obj->Sections + section_index - 1;
+        if (pSection->PointerToRawData >= pe_obj->nFileSize) {
+            return DW_DLV_NO_ENTRY;
+        }
         *return_data = pe_obj->lpFileBase + pSection->PointerToRawData;
         return DW_DLV_OK;
     }
@@ -166,9 +274,10 @@ mgwhelp_dwarf_pe_init(HANDLE hFile,
     DWORD dwFileSizeHi;
     DWORD dwFileSizeLo;
     Dwarf_Unsigned section_count;
+    struct mgwhelp_pe_symbol_table SymbolTable;
 
     /* Initialize the internal struct */
-    pe_obj = (pe_access_object_t *)calloc(1, sizeof *pe_obj);
+    pe_obj = new (std::nothrow) pe_access_object_t{};
     if (!pe_obj) {
         goto no_internals;
     }
@@ -192,21 +301,33 @@ mgwhelp_dwarf_pe_init(HANDLE hFile,
     assert(dwFileSizeHi == 0);
 #endif
 
-    pe_obj->pNtHeaders = (PIMAGE_NT_HEADERS)(pe_obj->lpFileBase + pe_obj->pDosHeader->e_lfanew);
-    pe_obj->Sections = (PIMAGE_SECTION_HEADER)((PBYTE)pe_obj->pNtHeaders + sizeof(DWORD) +
-                                               sizeof(IMAGE_FILE_HEADER) +
-                                               pe_obj->pNtHeaders->FileHeader.SizeOfOptionalHeader);
-    pe_obj->pSymbolTable =
-        (PIMAGE_SYMBOL)(pe_obj->lpFileBase + pe_obj->pNtHeaders->FileHeader.PointerToSymbolTable);
-    if (pe_obj->pNtHeaders->FileHeader.PointerToSymbolTable +
-            pe_obj->pNtHeaders->FileHeader.NumberOfSymbols * sizeof pe_obj->pSymbolTable[0] >
-        pe_obj->nFileSize) {
+    pe_obj->pNtHeaders = mgwhelp_pe_nt_headers(pe_obj->lpFileBase, pe_obj->nFileSize);
+    if (!pe_obj->pNtHeaders) {
+        OutputDebug("MGWHELP: %ls - not a valid PE image\n", image);
+        goto no_intfc;
+    }
+    pe_obj->Sections = IMAGE_FIRST_SECTION(pe_obj->pNtHeaders);
+
+    if (!mgwhelp_pe_symbol_table(pe_obj->lpFileBase, pe_obj->nFileSize, pe_obj->pNtHeaders,
+                                 &SymbolTable) &&
+        pe_obj->pNtHeaders->FileHeader.PointerToSymbolTable != 0) {
         OutputDebug("MGWHELP: %ls - symbol table extends beyond image size\n", image);
         goto no_intfc;
     }
 
-    pe_obj->pStringTable =
-        (PSTR)&pe_obj->pSymbolTable[pe_obj->pNtHeaders->FileHeader.NumberOfSymbols];
+    // Section names are 8 bytes, not necessarily NUL-terminated.  Longer names,
+    // which DWARF sections have, are "/<offset>" into the string table.
+    for (WORD i = 0; i < pe_obj->pNtHeaders->FileHeader.NumberOfSections; ++i) {
+        const char *pName = (const char *)pe_obj->Sections[i].Name;
+        std::string name(pName, strnlen(pName, IMAGE_SIZEOF_SHORT_NAME));
+        if (name.size() > 1 && name[0] == '/') {
+            PCSTR pLongName = mgwhelp_pe_string(&SymbolTable, strtoul(&name[1], NULL, 10));
+            if (pLongName) {
+                name = pLongName;
+            }
+        }
+        pe_obj->SectionNames.emplace_back(std::move(name));
+    }
 
     // https://sourceware.org/gdb/onlinedocs/gdb/Separate-Debug-Files.html
     section_count = pe_get_section_count(pe_obj);
@@ -225,6 +346,9 @@ mgwhelp_dwarf_pe_init(HANDLE hFile,
                 continue;
             }
             // debuglink is an ASCII filename from the .gnu_debuglink DWARF section
+            if (strnlen((const char *)data, doas.as_size) == doas.as_size) {
+                continue;
+            }
             const char *debuglink = (const char *)data;
             int wlen = MultiByteToWideChar(CP_UTF8, 0, debuglink, -1, nullptr, 0);
             if (wlen <= 0) {
@@ -302,7 +426,7 @@ no_intfc:
 no_view_of_file:
     CloseHandle(pe_obj->hFileMapping);
 no_file_mapping:
-    free(pe_obj);
+    delete pe_obj;
 no_internals:
     return res;
 }
@@ -316,7 +440,7 @@ mgwhelp_dwarf_pe_finish(Dwarf_Debug dbg, Dwarf_Error *error)
     free(intfc);
     UnmapViewOfFile(pe_obj->lpFileBase);
     CloseHandle(pe_obj->hFileMapping);
-    free(pe_obj);
+    delete pe_obj;
     *error = nullptr;
     return dwarf_object_finish(dbg);
 }
