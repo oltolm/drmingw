@@ -106,7 +106,6 @@ SymSetSearchPath
 SymSetSearchPathW
 SymUnDName
 SymUnDName64
-SymUnloadModule
 SymUnloadModule64
 UnDecorateSymbolNameW
 WinDbgExtensionDllInit

@@ -558,6 +558,35 @@ MgwSymLoadModuleExW(HANDLE hProcess,
 }
 
 
+BOOL WINAPI
+MgwSymUnloadModule64(HANDLE hProcess, DWORD64 BaseOfDll)
+{
+    // Forget the module, as another one may be loaded at the same address.
+    struct mgwhelp_process *process = mgwhelp_process_lookup(hProcess);
+    if (process) {
+        struct mgwhelp_module **link = &process->modules;
+        while (*link) {
+            struct mgwhelp_module *module = *link;
+            if (module->Base == BaseOfDll) {
+                *link = module->next;
+                mgwhelp_module_destroy(module);
+                break;
+            }
+            link = &module->next;
+        }
+    }
+
+    return SymUnloadModule64(hProcess, BaseOfDll);
+}
+
+
+BOOL WINAPI
+MgwSymUnloadModule(HANDLE hProcess, DWORD BaseOfDll)
+{
+    return MgwSymUnloadModule64(hProcess, BaseOfDll);
+}
+
+
 /*
  * The GetModuleBase function retrieves the base address of the module that
  * contains the specified address.

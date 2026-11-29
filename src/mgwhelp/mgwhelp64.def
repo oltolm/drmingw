@@ -9,6 +9,8 @@ EXPORTS
 	SymGetLineFromAddrW64 = MgwSymGetLineFromAddrW64
         SymLoadModuleEx = MgwSymLoadModuleEx
         SymLoadModuleExW = MgwSymLoadModuleExW
+	SymUnloadModule = MgwSymUnloadModule
+	SymUnloadModule64 = MgwSymUnloadModule64
         UnDecorateSymbolName = MgwUnDecorateSymbolName
         UnDecorateSymbolNameW = MgwUnDecorateSymbolNameW
 	SymAddrIncludeInlineTrace = MgwSymAddrIncludeInlineTrace
@@ -108,6 +110,4 @@ EXPORTS
 	SymSetSearchPathW
 	SymUnDName
 	SymUnDName64
-	SymUnloadModule
-	SymUnloadModule64
 	WinDbgExtensionDllInit

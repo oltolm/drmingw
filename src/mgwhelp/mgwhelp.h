@@ -51,6 +51,12 @@ MgwSymLoadModuleExW(HANDLE hProcess,
                     DWORD Flags);
 
 EXTERN_C BOOL WINAPI
+MgwSymUnloadModule(HANDLE hProcess, DWORD BaseOfDll);
+
+EXTERN_C BOOL WINAPI
+MgwSymUnloadModule64(HANDLE hProcess, DWORD64 BaseOfDll);
+
+EXTERN_C BOOL WINAPI
 MgwSymFromAddr(HANDLE hProcess, DWORD64 Address, PDWORD64 Displacement, PSYMBOL_INFO Symbol);
 
 EXTERN_C BOOL WINAPI
