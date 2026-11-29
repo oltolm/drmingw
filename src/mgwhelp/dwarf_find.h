@@ -20,6 +20,7 @@
 #pragma once
 
 #include "dwarfstack.h"
+#include <windows.h>
 #include <string>
 #include <vector>
 
@@ -32,12 +33,12 @@
 struct dwarf_frame_info {
     std::string functionname;
     Dwarf_Addr function_addr = 0;
-    unsigned int offset_addr = 0;
+    DWORD64 offset_addr = 0;
 
     std::wstring filename;
     unsigned int line = 0;
     Dwarf_Addr line_addr = 0;
-    unsigned int line_offset_addr = 0;
+    DWORD64 line_offset_addr = 0;
 };
 
 /*
@@ -48,4 +49,4 @@ struct dwarf_frame_info {
  * Returns an empty vector if the address has no DWARF information.
  */
 std::vector<dwarf_frame_info>
-dwarf_find_frames(dwst_module *module, wchar_t *name, Dwarf_Addr image_base, Dwarf_Addr addr);
+dwarf_find_frames(dwst_module *module, const wchar_t *name, Dwarf_Addr image_base, Dwarf_Addr addr);

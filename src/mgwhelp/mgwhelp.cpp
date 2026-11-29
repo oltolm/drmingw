@@ -87,7 +87,7 @@ struct mgwhelp_process {
 };
 
 
-struct mgwhelp_process *processes = NULL;
+static struct mgwhelp_process *processes = NULL;
 
 
 static DWORD64 WINAPI
@@ -104,7 +104,7 @@ GetModuleBase(HANDLE hProcess, DWORD64 dwAddress);
  *   - https://www.microsoft.com/msj/backissues86.aspx
  * - http://go.microsoft.com/fwlink/p/?linkid=84140
  */
-[[maybe_unused]] static BOOL
+static BOOL
 pe_find_symbol(struct mgwhelp_module *module,
                DWORD64 Addr,
                std::string &SymbolName,
@@ -1130,7 +1130,7 @@ dwarf_fill_line(const dwarf_frame_info &frame,
     Line->Address = Address - frame.line_offset_addr;
 
     if (pdwDisplacement) {
-        *pdwDisplacement = frame.line_offset_addr;
+        *pdwDisplacement = (DWORD)frame.line_offset_addr;
     }
     return TRUE;
 }

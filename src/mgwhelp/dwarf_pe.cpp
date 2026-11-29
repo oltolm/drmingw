@@ -445,8 +445,14 @@ pe_dwarf_init(PBYTE lpFileBase,
                     OutputDebug("MGWHELP: %ls - CRC mismatch\n", debugImageStr);
                     UnmapViewOfFile(lpDebugFileBase);
                 } else {
+                    // Don't leak the debug file's error when falling back to the
+                    // image's own DWARF below.
+                    Dwarf_Error debugError = nullptr;
                     res = pe_dwarf_init(lpDebugFileBase, nDebugFileSize, true, debugImageStr,
-                                        errhand, errarg, ret_dbg, error);
+                                        errhand, errarg, ret_dbg, &debugError);
+                    if (res == DW_DLV_ERROR) {
+                        dwarf_dealloc_error(nullptr, debugError);
+                    }
                     break;
                 }
             }
@@ -510,6 +516,10 @@ dwarf_pe_finish(Dwarf_Debug dbg, Dwarf_Error *error)
 {
     Dwarf_Obj_Access_Interface_a *intfc = dbg->de_obj_file;
     pe_access_object_t *pe_obj = (pe_access_object_t *)intfc->ai_object;
+
+    // Finish libdwarf before freeing the object it reads from.
+    int res = dwarf_object_finish(dbg);
+
     free(intfc);
     if (pe_obj->bOwnView) {
         UnmapViewOfFile(pe_obj->lpFileBase);
@@ -518,7 +528,7 @@ dwarf_pe_finish(Dwarf_Debug dbg, Dwarf_Error *error)
     if (error) {
         *error = nullptr;
     }
-    return dwarf_object_finish(dbg);
+    return res;
 }
 
 

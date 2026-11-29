@@ -95,7 +95,7 @@ find_frames_cbW(uint64_t addr,
 }
 
 std::vector<dwarf_frame_info>
-dwarf_find_frames(dwst_module *module, wchar_t *name, Dwarf_Addr image_base, Dwarf_Addr addr)
+dwarf_find_frames(dwst_module *module, const wchar_t *name, Dwarf_Addr image_base, Dwarf_Addr addr)
 {
     struct find_frames_context ctx;
     ctx.addr = addr;
